@@ -1,0 +1,85 @@
+{
+  "hardware": {
+    "python": "3.13.18",
+    "platform": "Linux-6.18.44-fc-v1045-x86_64-with-glibc2.39",
+    "cpu_logical": 2,
+    "cpu_physical": 2,
+    "ram_gb": 7.8,
+    "gmpy2": "2.3.2",
+    "gmp": "GMP 6.3.0"
+  },
+  "results": [
+    {
+      "digits": 1000000,
+      "workers": 1,
+      "repeat": 5,
+      "wall_median_s": 0.6066337510000039,
+      "wall_min_s": 0.5790543509999964,
+      "wall_max_s": 0.7212767439999936,
+      "peak_rss_gb": 0.03249359130859375,
+      "digits_per_s_median": 1648441.0871494578,
+      "verified_all": true,
+      "verify_detail": [
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        }
+      ],
+      "reported_active_s": [
+        0.46765780448913574,
+        0.40946173667907715,
+        0.38599371910095215,
+        0.4065566062927246,
+        0.37685084342956543
+      ],
+      "reference": "user file"
+    },
+    {
+      "digits": 1000000,
+      "workers": 2,
+      "repeat": 5,
+      "wall_median_s": 0.6291162180000072,
+      "wall_min_s": 0.5987850690000016,
+      "wall_max_s": 0.6341322739999953,
+      "peak_rss_gb": 0.07417678833007812,
+      "digits_per_s_median": 1589531.427403114,
+      "verified_all": true,
+      "verify_detail": [
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        },
+        {
+          "ok": true
+        }
+      ],
+      "reported_active_s": [
+        0.4006774425506592,
+        0.41367602348327637,
+        0.41405606269836426,
+        0.3525426387786865,
+        0.3886301517486572
+      ],
+      "reference": "user file"
+    }
+  ]
+}
