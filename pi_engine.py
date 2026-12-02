@@ -1,194 +1,301 @@
-"""موتور محاسبه‌ی π: الگوریتم Chudnovsky با binary splitting.
-- محاسبه به‌صورت بلوک‌های قابل توقف انجام می‌شود.
-- هر بلوک بین چند هسته (فرایند) موازی می‌شود.
-- وضعیت میانی روی دیسک ذخیره (checkpoint) و از همان‌جا ادامه داده می‌شود.
+"""Pi computation engine (Python reference engine, v2).
+
+Chudnovsky series + balanced binary splitting over fixed-size blocks.
+
+Design (fixes the defects measured in benchmarks/probe_existing_bugs.py):
+  * Fixed block size -> PAUSE/STOP latency is bounded by one block (~0.1 s), not by a
+    block that grows with the amount of work already done.
+  * Finished blocks are merged on a stack like a binary counter (balanced reduction).
+  * Checkpoints: versioned + SHA-256 + fsync + two generations, one file per target.
+    While PAUSED the checkpoint is written once, not in a loop.
+  * Output files are written atomically.
+  * The number of terms and the number of certified digits come from a rigorous
+    truncation bound (pi_math), and the final digits are certified by interval check.
+  * Elapsed time includes merge, checkpoint and final phases; paused time is excluded.
+  * Optional memory limit (resident set of this process tree).
+
+Public entry point is `worker(...)`, run in its own process by the GUI.
 """
-import json
+import collections
+import math
+import multiprocessing as mp
 import os
-import pickle
 import queue
 import time
-import multiprocessing as mp
 
-import importlib.metadata as _md
+import psutil
 
-# gmpy2 نسخه‌اش را از متادیتای نصب می‌خواند؛ در فایل exe این متادیتا نیست.
-# این patch باید پیش از import gmpy2 اعمال شود.
-_orig_version = _md.version
+import pi_checkpoint as ckpt_mod
+import pi_io
+from pi_math import bs, merge, pi_digits, safe_digits, terms_needed
 
-
-def _patched_version(name, *args, **kwargs):
-    if name == "gmpy2":
-        return "2.3.2"
-    return _orig_version(name, *args, **kwargs)
+BLOCK_TERMS = 16384         # terms per task (~0.1 s of work on one core)
+CKPT_INTERVAL = 60.0        # minimum seconds between automatic checkpoints
+FINAL_RATIO = 0.75          # empirical (this machine, 1M-8M digits: 0.73-0.79): final-fold+sqrt+div+str time / compute time
 
 
-_md.version = _patched_version
-
-from gmpy2 import mpz, isqrt, to_binary, from_binary
-
-C3_24 = 10939058860032000
-TERM_DIGITS = 14          # عدد محافظه‌کارانه‌ی ارقام هر جمله (واقعی ≈ 14.18)
-CKPT_INTERVAL = 60.0      # ثانیه بین دو checkpoint خودکار
-
-
-def bs(a, b):
-    """binary splitting برای بازه‌ی [a, b) از سری Chudnovsky."""
-    if b - a == 1:
-        if a == 0:
-            P = Q = mpz(1)
-        else:
-            P = mpz((6 * a - 5) * (2 * a - 1) * (6 * a - 1))
-            Q = mpz(a) * a * a * C3_24
-        T = P * (13591409 + 545140134 * a)
-        return P, Q, (-T if a & 1 else T)
-    m = (a + b) // 2
-    P1, Q1, T1 = bs(a, m)
-    P2, Q2, T2 = bs(m, b)
-    return P1 * P2, Q1 * Q2, T1 * Q2 + P1 * T2
-
-
-def merge(x, y):
-    P1, Q1, T1 = x
-    P2, Q2, T2 = y
-    return P1 * P2, Q1 * Q2, T1 * Q2 + P1 * T2
-
-
-def _bs_task(rng):
+# ------------------------------------------------------------------ helpers
+def _bs_block(rng):
     return bs(rng[0], rng[1])
 
 
-def parallel_bs(a, b, pool, workers):
-    """بازه را بین workers تکه می‌کند، موازی حساب و به ترتیب ادغام می‌کند."""
-    n = b - a
-    if pool is None or workers < 2 or n < 20000:
-        return bs(a, b)
-    cuts = [a + n * i // workers for i in range(workers + 1)]
-    parts = pool.map(_bs_task, [(cuts[i], cuts[i + 1]) for i in range(workers)])
-    acc = parts[0]
-    for p in parts[1:]:
-        acc = merge(acc, p)
-    return acc
+class ActiveClock:
+    """Monotonic stopwatch that excludes paused time and can start from a saved total."""
+
+    def __init__(self, base=0.0):
+        self.base, self._t0 = base, None
+
+    def start(self):
+        if self._t0 is None:
+            self._t0 = time.monotonic()
+
+    def stop(self):
+        if self._t0 is not None:
+            self.base += time.monotonic() - self._t0
+            self._t0 = None
+
+    def now(self):
+        return self.base + (0.0 if self._t0 is None else time.monotonic() - self._t0)
 
 
-def pi_string(Q, T, n):
-    """رشته‌ی '3' + n رقم اعشار از روی حالت (Q, T) تولید می‌کند."""
-    m = n + 12  # ارقام محافظ
-    prec = int(m * 3.3219280948873626) + 64
-    sq = isqrt(mpz(10005) << (2 * prec))           # sqrt(10005) * 2^prec
-    pif = (426880 * sq * Q) // T                    # pi * 2^prec
-    return str((pif * mpz(10) ** m) >> prec)[: n + 1]
+def _work(k):
+    """Relative cost model of binary splitting: ~ n * log(n)^2 (FFT multiplication)."""
+    return k * math.log2(k + 2) ** 2
 
 
-def write_output(path, st, n, meta):
-    s = pi_string(st[1], st[2], n)
-    with open(path, "w", encoding="ascii", newline="\n", buffering=1 << 20) as f:
-        f.write(s[0] + "." + s[1:])
-    meta = dict(meta, digits_saved=n, saved_at=time.strftime("%Y-%m-%d %H:%M:%S"))
-    with open(path + ".meta.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+class EtaEstimator:
+    """ETA from the measured elapsed time and the n*log^2(n) cost model, plus an
+    empirical allowance for the final phase (sqrt, division, str, write)."""
+
+    def __init__(self, total_terms, final_ratio=FINAL_RATIO):
+        self.K, self.ratio = total_terms, final_ratio
+        self.compute_end = None          # active time when the compute phase finished
+
+    def finish_compute(self, active):
+        self.compute_end = active
+
+    def remaining(self, k, active):
+        if not self.K:
+            return None
+        if self.compute_end is not None:                       # final phase
+            return max(0.0, self.ratio * self.compute_end - (active - self.compute_end))
+        if k <= 0 or active <= 0:
+            return None
+        total_compute = active * _work(self.K) / _work(k)
+        return max(0.0, total_compute * (1 + self.ratio) - active)
 
 
-def save_ckpt(path, target, k, st):
-    data = {"target": target, "k": k,
-            "P": to_binary(st[0]), "Q": to_binary(st[1]), "T": to_binary(st[2])}
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        pickle.dump(data, f, protocol=4)
-    os.replace(tmp, path)
+def _fold(entries):
+    """Non-destructively fold stack entries into (Q, T). P of the result is never needed."""
+    parts = [(P, Q, T) for _, _, P, Q, T in entries]
+    acc = parts[-1]
+    for e in reversed(parts[:-1]):
+        acc = merge(e, acc, need_p=False)
+    return acc[1], acc[2]
 
 
-def load_ckpt(path):
-    if not path or not os.path.exists(path):
-        return None
-    with open(path, "rb") as f:
-        d = pickle.load(f)
-    st = (from_binary(d["P"]), from_binary(d["Q"]), from_binary(d["T"]))
-    return d["target"], d["k"], st
-
-
-def _drain(cmd_q, block):
-    cmds = []
+def _rss_tree():
     try:
-        if block:
-            cmds.append(cmd_q.get(timeout=0.5))
-        while True:
-            cmds.append(cmd_q.get_nowait())
-    except queue.Empty:
-        pass
-    return cmds
+        p = psutil.Process()
+        return sum(q.memory_info().rss for q in [p] + p.children(recursive=True))
+    except psutil.Error:
+        return 0
 
 
-def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta):
-    """اجرا در فرایند جدا تا رابط گرافیکی هیچ‌وقت قفل نشود."""
+def _parent_alive():
+    pp = mp.parent_process()
+    return pp is None or pp.is_alive()
+
+
+# ------------------------------------------------------------------ worker
+def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
+           mem_limit_bytes=None, block_terms=BLOCK_TERMS, legacy_ckpt=None):
+    """Runs in a separate process so the GUI never blocks.
+
+    target     number of decimals, or None (run until STOP).
+    ckpt       checkpoint path for this target (see pi_checkpoint.path_for).
+    commands   ("pause",) ("resume",) ("stop",) ("save", path) via cmd_q.
+    """
     pool = None
+    terminate = False
+    clock = ActiveClock()
     try:
-        loaded = load_ckpt(ckpt)
-        if loaded and loaded[0] != target:
-            loaded = None
-        k, st = (loaded[1], loaded[2]) if loaded else (0, None)
+        st, notes = ckpt_mod.load(ckpt, target, legacy_path=legacy_ckpt)
+        for n in notes:
+            evt_q.put(("warning", n))
+        entries = list(st["entries"]) if st else []
+        k = st["k"] if st else 0
+        clock = ActiveClock(st["active_seconds"] if st else 0.0)
+        need = None if target is None else terms_needed(target)
+        saved_k = k if st else -1            # k of the last checkpoint on disk
+
+        def do_save(path):
+            if not entries:
+                evt_q.put(("error", "هیچ داده‌ی ذخیره‌شده‌ای برای این هدف پیدا نشد."))
+                return False
+            n = safe_digits(k) if target is None else min(target, safe_digits(k))
+            if n < 1:
+                evt_q.put(("error", "هنوز ارقام قابل اعتمادی محاسبه نشده است."))
+                return False
+            Q, T = _fold(entries)
+            digits = pi_digits(Q, T, n, k)
+            pi_io.write_pi_output(path, digits, dict(meta, terms=k, certified=True))
+            evt_q.put(("saved", path, n))
+            return True
+
+        def checkpoint():
+            nonlocal saved_k
+            if entries and k != saved_k:
+                ckpt_mod.save(ckpt, target, entries, clock.now(), block_terms)
+                saved_k = k
 
         if save_only:
-            if st is None:
-                evt_q.put(("error", "هیچ داده‌ی ذخیره‌شده‌ای برای این هدف پیدا نشد."))
-                return
-            n = max(0, TERM_DIGITS * k - 20)
-            write_output(out_path, st, n, meta)
-            evt_q.put(("saved", out_path, n))
+            do_save(out_path)
             return
 
         if workers > 1:
             pool = mp.Pool(workers)
-        need = None if target is None else target // TERM_DIGITS + 2
-        paused, stop, last_ck = False, False, time.time()
-        active = 0.0
-        evt_q.put(("progress", TERM_DIGITS * k, active, "running"))
+        window = max(2, workers * 2)
+        pending = collections.deque()        # (a, b, AsyncResult) in term order
+        next_a = k
+        eta = EtaEstimator(need)
+        inbox = []
+        paused = stop = False
+        last_ck = time.monotonic()
+        ck_interval = CKPT_INTERVAL
 
+        def pull():
+            try:
+                while True:
+                    inbox.append(cmd_q.get_nowait())
+            except queue.Empty:
+                pass
+
+        def emit(state="running"):
+            digits = min(safe_digits(k), target) if target else safe_digits(k)
+            now = clock.now()
+            evt_q.put(("progress", digits, now, state))
+            rem = eta.remaining(k, now) if state == "running" else None
+            frac = None if (rem is None or need is None) else now / (now + rem) if now + rem > 0 else 0
+            evt_q.put(("eta", rem, frac, "compute"))
+
+        clock.start()
+        emit()
         while True:
-            for op, *arg in _drain(cmd_q, block=paused):
+            pull()
+            while inbox:
+                op, *arg = inbox.pop(0)
                 if op == "pause":
                     paused = True
                 elif op == "resume":
                     paused = False
                 elif op == "stop":
                     stop = True
-                elif op == "save" and st is not None:
-                    n = max(0, TERM_DIGITS * k - 20)
-                    write_output(arg[0], st, n, meta)
-                    evt_q.put(("saved", arg[0], n))
+                elif op == "save":
+                    do_save(arg[0])
             if stop:
-                if st is not None:
-                    save_ckpt(ckpt, target, k, st)
-                evt_q.put(("stopped", TERM_DIGITS * k))
+                clock.stop()
+                checkpoint()
+                terminate = True
+                evt_q.put(("stopped", safe_digits(k)))
                 return
             if paused:
-                if st is not None:
-                    save_ckpt(ckpt, target, k, st)
-                evt_q.put(("progress", TERM_DIGITS * k, active, "paused"))
+                clock.stop()
+                checkpoint()                 # once, not in a loop
+                evt_q.put(("progress", safe_digits(k), clock.now(), "paused"))
+                while paused and not stop:   # block: no CPU, no disk traffic
+                    try:
+                        inbox.append(cmd_q.get(timeout=1.0))
+                    except queue.Empty:
+                        if not _parent_alive():
+                            stop = True
+                    while inbox and not stop:
+                        op, *arg = inbox.pop(0)
+                        if op == "resume":
+                            paused = False
+                        elif op == "stop":
+                            stop = True
+                        elif op == "save":
+                            do_save(arg[0])
+                if not stop:
+                    clock.start()
+                    emit()
                 continue
             if need is not None and k >= need:
                 break
 
-            size = max((workers or 1) * 4000, k // 3)
-            if need is not None:
-                size = min(size, need - k)
-            t0 = time.time()
-            blk = parallel_bs(k, k + size, pool, workers)
-            st = blk if st is None else merge(st, blk)
-            k += size
-            active += time.time() - t0
-            evt_q.put(("progress", TERM_DIGITS * k, active, "running"))
-            if time.time() - last_ck > CKPT_INTERVAL:
-                save_ckpt(ckpt, target, k, st)
-                last_ck = time.time()
+            # ---- obtain the next block (in order), staying responsive to commands
+            if pool is None:
+                a = next_a
+                b = a + block_terms if need is None else min(a + block_terms, need)
+                blk = bs(a, b)
+                next_a = b
+            else:
+                while len(pending) < window and (need is None or next_a < need):
+                    a = next_a
+                    b = a + block_terms if need is None else min(a + block_terms, need)
+                    pending.append((a, b, pool.apply_async(_bs_block, ((a, b),))))
+                    next_a = b
+                a, b, ar = pending[0]
+                while not ar.ready():
+                    ar.wait(0.05)
+                    pull()
+                    if inbox or not _parent_alive():
+                        break
+                if not ar.ready():
+                    if not _parent_alive():
+                        inbox.append(("stop",))
+                    continue                 # handle the command at the top
+                blk = ar.get()
+                pending.popleft()
 
-        write_output(out_path, st, target, meta)
-        if ckpt and os.path.exists(ckpt):
-            os.remove(ckpt)
-        evt_q.put(("done", out_path, target, active))
-    except Exception as e:  # گزارش خطا به رابط، بدون کرش
+            entries.append((a, b, *blk))
+            k = b
+            # balanced reduction: merge while the previous entry is not larger
+            while len(entries) >= 2 and (entries[-2][1] - entries[-2][0]) <= (
+                    entries[-1][1] - entries[-1][0]):
+                a1, _, *x = entries[-2]
+                _, b2, *y = entries[-1]
+                entries[-2:] = [(a1, b2, *merge(tuple(x), tuple(y)))]
+
+            emit()
+            if mem_limit_bytes and _rss_tree() > mem_limit_bytes:
+                clock.stop()
+                checkpoint()
+                terminate = True
+                evt_q.put(("error", f"سقف حافظه ({mem_limit_bytes / 2**30:.1f} GB) رد شد؛ "
+                                    "پیشرفت ذخیره شد."))
+                return
+            if time.monotonic() - last_ck > ck_interval:
+                t = time.monotonic()
+                checkpoint()
+                last_ck = time.monotonic()
+                ck_interval = max(CKPT_INTERVAL, 10 * (last_ck - t))   # keep overhead <10%
+
+        # ---- final phase
+        eta.finish_compute(clock.now())
+        evt_q.put(("phase", "finalizing", eta.ratio * eta.compute_end))   # GUI counts down
+        checkpoint()                          # never lose the finished compute phase
+        t_final = time.monotonic()
+        Q, T = _fold(entries)
+        digits = pi_digits(Q, T, target, k)
+        del Q, T
+        t_write = time.monotonic()
+        pi_io.write_pi_output(out_path, digits, dict(meta, terms=k, certified=True))
+        del digits
+        t_end = time.monotonic()
+        ckpt_mod.remove_all(ckpt)             # only after the output is safely on disk
+        clock.stop()
+        evt_q.put(("done", out_path, target, clock.now(),
+                   {"compute_s": eta.compute_end, "extract_s": t_write - t_final,
+                    "write_s": t_end - t_write}))
+    except Exception as e:  # report to the GUI instead of crashing silently
+        terminate = True
         evt_q.put(("error", repr(e)))
     finally:
         if pool is not None:
-            pool.close()
+            if terminate:
+                pool.terminate()
+            else:
+                pool.close()
             pool.join()

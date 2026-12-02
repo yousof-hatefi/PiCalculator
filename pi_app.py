@@ -9,10 +9,11 @@ from tkinter import ttk, filedialog, messagebox
 import psutil
 
 import hardware
+import pi_checkpoint
 import pi_engine
 
 APP_DIR = os.path.join(os.path.expanduser("~"), "PiDigits")
-CKPT = os.path.join(APP_DIR, "progress.ckpt")
+LEGACY_CKPT = os.path.join(APP_DIR, "progress.ckpt")   # فرمت قدیمی (فقط خواندنی/واردسازی)
 PRESETS = [("۱ میلیون", 10**6), ("۱۰۰ میلیون", 10**8), ("۱ میلیارد", 10**9)]
 
 
@@ -39,6 +40,11 @@ class App:
         self.out_path = None
         self.workers = max(1, self.hw["cores_physical"])
         self._gpu_t = 0.0
+        self.eta = None            # ثانیه‌ی باقی‌مانده طبق آخرین پیام موتور
+        self.eta_t = 0.0           # لحظه‌ی دریافت آن پیام (برای شمارش معکوس فاز نهایی)
+        self.frac = None
+        self.closing = False
+        self.closing_t = 0.0
         self._build()
         psutil.cpu_percent(None)
         self.root.after(200, self._poll)
@@ -70,6 +76,14 @@ class App:
         self.unlimited = tk.BooleanVar(value=False)
         ttk.Checkbutton(ctl, text="حداکثر (تا STOP)", variable=self.unlimited).grid(
             row=0, column=5, padx=6)
+        ttk.Label(ctl, text="تعداد worker:").grid(row=1, column=0, padx=6, pady=4, sticky="e")
+        self.workers_var = tk.IntVar(value=self.workers)
+        ttk.Spinbox(ctl, from_=1, to=max(1, self.hw["cores_logical"]), width=6,
+                    textvariable=self.workers_var).grid(row=1, column=1, sticky="w")
+        ttk.Label(ctl, text="سقف RAM (GB، ۰ = بدون سقف):").grid(row=1, column=2, columnspan=2,
+                                                                   padx=6, sticky="e")
+        self.mem_var = tk.StringVar(value="0")
+        ttk.Entry(ctl, textvariable=self.mem_var, width=8).grid(row=1, column=4, sticky="w")
 
         btns = ttk.Frame(self.root)
         btns.pack(fill="x", **pad)
@@ -131,6 +145,14 @@ class App:
         except ValueError:
             messagebox.showerror("خطا", "تعداد ارقام باید عدد صحیح مثبت باشد.")
             return
+        try:
+            self.workers = max(1, int(self.workers_var.get()))
+            self.mem_gb = float(self.mem_var.get().replace(",", ".") or 0)
+            if self.mem_gb < 0:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            messagebox.showerror("خطا", "تعداد worker و سقف RAM باید عدد معتبر باشند.")
+            return
         default = f"pi_{target if target else 'max'}.txt"
         path = filedialog.asksaveasfilename(title="ذخیره‌ی خروجی در", defaultextension=".txt",
                                             initialfile=default,
@@ -139,18 +161,24 @@ class App:
             return
         self.target, self.out_path = target, path
         self.digits, self.active = 0, 0.0
+        self.eta = self.frac = None
         self._spawn(save_only=False)
         self.state = "running"
         self._update_buttons()
         self._log(f"شروع محاسبه: {'حداکثر' if target is None else f'{target:,} رقم'} | {self.workers} فرایند")
 
-    def _spawn(self, save_only, out=None):
+    def _spawn(self, save_only, out=None, target="__self__"):
+        if target == "__self__":
+            target = self.target
         self.cmd_q, self.evt_q = mp.Queue(), mp.Queue()
-        meta = {"target_digits": self.target, "algorithm": "Chudnovsky + binary splitting",
+        meta = {"target_digits": target, "algorithm": "Chudnovsky + balanced binary splitting",
                 "cpu": self.hw["cpu"], "workers": self.workers}
+        mem = int(getattr(self, "mem_gb", 0) * 2**30) or None
+        ckpt = pi_checkpoint.path_for(APP_DIR, target)
         self.proc = mp.Process(target=pi_engine.worker,
-                               args=(self.target, CKPT, out or self.out_path, self.cmd_q,
-                                     self.evt_q, self.workers, save_only, meta))
+                               args=(target, ckpt, out or self.out_path, self.cmd_q,
+                                     self.evt_q, self.workers, save_only, meta, mem, 
+                                     pi_engine.BLOCK_TERMS, LEGACY_CKPT))
         self.proc.start()
 
     def _send(self, cmd):
@@ -158,7 +186,7 @@ class App:
             return
         self.cmd_q.put(cmd)
         if cmd[0] == "pause":
-            self._log("توقف پس از پایان بلوک جاری...")
+            self._log("توقف موقت درخواست شد (حداکثر چند دهم ثانیه).")
         elif cmd[0] == "stop":
             self.state = "stopping"
             self._log("درخواست توقف ثبت شد؛ وضعیت ذخیره می‌شود.")
@@ -175,18 +203,31 @@ class App:
             return
         if self._alive():
             self.cmd_q.put(("save", path))
-        elif os.path.exists(CKPT):
-            self._spawn(save_only=True, out=path)
+            return
+        try:   # هدف را از کادر ورودی می‌گیریم، نه از وضعیت قبلی برنامه (کار بعد از ری‌استارت)
+            target = None if self.unlimited.get() else int(
+                self.digits_var.get().replace(",", "").strip())
+        except ValueError:
+            messagebox.showerror("خطا", "تعداد ارقام باید عدد صحیح مثبت باشد.")
+            return
+        base = pi_checkpoint.path_for(APP_DIR, target)
+        if any(os.path.exists(x) for x in (base, base + ".prev", base + ".tmp", LEGACY_CKPT)):
+            self._spawn(save_only=True, out=path, target=target)
         else:
-            messagebox.showinfo("اطلاع", "هنوز نتیجه‌ای برای ذخیره وجود ندارد.")
+            messagebox.showinfo("اطلاع", "برای این هدف هنوز نتیجه‌ای برای ذخیره وجود ندارد.")
 
     def _on_close(self):
         if self._alive():
             if not messagebox.askyesno("خروج", "محاسبه در حال اجراست. با خروج، پیشرفت ذخیره و "
                                                "در اجرای بعدی ادامه داده می‌شود. خارج شوم؟"):
                 return
+            # خروج بدون قفل شدن پنجره: STOP می‌فرستیم و در _poll منتظر پایان می‌مانیم.
+            self.closing, self.closing_t = True, time.time()
+            self.state = "stopping"
+            self._update_buttons()
             self.cmd_q.put(("stop",))
-            self.proc.join(timeout=300)
+            self._log("در حال ذخیره‌ی پیشرفت و خروج...")
+            return
         self.root.destroy()
 
     # ---------- دریافت پیام‌ها و به‌روزرسانی آمار ----------
@@ -199,8 +240,18 @@ class App:
                     break
                 self._handle(msg)
         if self.proc is not None and not self._alive() and self.state != "idle":
+            code = self.proc.exitcode
+            if code not in (0, None) and not self.closing:
+                self._log(f"پردازش محاسبه به‌طور غیرمنتظره پایان یافت (کد {code}؛ ممکن است کمبود "
+                          "حافظه باشد). آخرین checkpoint معتبر حفظ شده است.")
             self.state = "idle"
             self._update_buttons()
+        if self.closing:
+            if not self._alive():
+                self.root.destroy()
+                return
+            if time.time() - self.closing_t > 600:     # آخرین راه: checkpoint قبلی سالم است
+                self.proc.terminate()
         self._refresh_stats()
         self.root.after(200, self._poll)
 
@@ -211,6 +262,14 @@ class App:
             if msg[3] == "paused":
                 self.state = "paused"
                 self._update_buttons()
+        elif kind == "eta":
+            self.eta, self.frac, self.eta_t = msg[1], msg[2], time.time()
+        elif kind == "phase":
+            self._log("مرحله‌ی نهایی: جذر، تقسیم، تبدیل به رقم و نوشتن فایل...")
+            if len(msg) > 2:
+                self.eta, self.frac, self.eta_t = msg[2], None, time.time()
+        elif kind == "warning":
+            self._log("هشدار: " + msg[1])
         elif kind == "saved":
             self._log(f"ذخیره شد: {msg[1]} ({msg[2]:,} رقم)")
         elif kind == "stopped":
@@ -239,10 +298,12 @@ class App:
         v["speed"].set(f"{speed:,.0f}")
         v["elapsed"].set(fmt_time(self.active))
         eta = None
-        if self.target and speed > 0 and self.state == "running":
-            eta = max(0, (self.target - self.digits) / speed)
-        v["eta"].set(fmt_time(eta) if eta is not None else "—")
-        if self.target:
+        if self.eta is not None and self.state == "running":
+            eta = max(0.0, self.eta - (time.time() - self.eta_t))   # شمارش معکوس بین پیام‌ها
+        v["eta"].set(("≈ " + fmt_time(eta)) if eta is not None else "—")
+        if self.frac is not None and self.state in ("running", "paused"):
+            self.bar["value"] = min(100, 100 * self.frac)
+        elif self.target:
             self.bar["value"] = min(100, 100 * self.digits / self.target)
         v["cpu"].set(f"{psutil.cpu_percent(None):.0f}%")
         ram = 0

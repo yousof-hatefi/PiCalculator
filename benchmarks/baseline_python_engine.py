@@ -24,12 +24,15 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, ROOT)
+# PI_ENGINE_DIR lets the same benchmark run an older engine (e.g. a git worktree of the
+# baseline tag) so both engines are measured by identical code and settings.
+ENGINE_DIR = os.environ.get("PI_ENGINE_DIR", ROOT)
+sys.path.insert(0, ENGINE_DIR)
 sys.path.insert(0, HERE)
 
 import psutil  # noqa: E402
 
-import pi_engine  # noqa: E402  (original, untouched)
+import pi_engine  # noqa: E402
 from reference_agm import pi_digits_agm, PI_100  # noqa: E402
 
 
@@ -138,6 +141,7 @@ def main():
         hw["gmp"] = gmpy2.mp_version()
     except Exception:
         pass
+    hw["engine_dir"] = ENGINE_DIR
     print("hardware:", hw)
     results = []
     with tempfile.TemporaryDirectory() as td:
