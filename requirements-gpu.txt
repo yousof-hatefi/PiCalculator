@@ -1,0 +1,12 @@
+# GPU backend dependencies (optional; CPU backend works without these).
+# Install on Windows/Linux with an NVIDIA driver supporting CUDA 12:
+#   python -m pip install -r requirements-gpu.txt
+# Tested with: cupy-cuda12x 14.3.0, nvidia-cuda-nvrtc-cu12 12.9.86,
+# nvidia-cufft-cu12 11.4.1.4, nvidia-cuda-runtime-cu12 12.9.79,
+# nvidia-cuda-cccl-cu12 12.9.27.
+-r requirements.txt
+cupy-cuda12x>=14.3,<15
+nvidia-cuda-nvrtc-cu12>=12.9
+nvidia-cufft-cu12>=11.4
+nvidia-cuda-runtime-cu12>=12.9
+nvidia-cuda-cccl-cu12>=12.9

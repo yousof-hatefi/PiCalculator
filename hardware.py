@@ -5,6 +5,9 @@ import subprocess
 
 import psutil
 
+GPU_QUERY_ARGS = ["--query-gpu=name,memory.total,memory.used,utilization.gpu",
+                  "--format=csv,noheader,nounits"]
+
 
 def _cpu_name():
     try:
@@ -32,19 +35,34 @@ def _cpu_flags():
         return []
 
 
+def gpu_executable():
+    """Return the full path of nvidia-smi, or None."""
+    return shutil.which("nvidia-smi")
+
+
+def parse_gpu_output(text):
+    """Parse nvidia-smi CSV output into the dict used by the GUI (or None)."""
+    try:
+        out = (text or "").strip()
+        if not out:
+            return None
+        name, total, used, util = [x.strip() for x in out.splitlines()[0].split(",")]
+        return {"name": name, "vram_total_mb": int(total), "vram_used_mb": int(used),
+                "util": int(util)}
+    except Exception:
+        return None
+
+
 def _gpu():
-    exe = shutil.which("nvidia-smi")
+    exe = gpu_executable()
     if not exe:
         return None
     try:
         out = subprocess.run(
-            [exe, "--query-gpu=name,memory.total,memory.used,utilization.gpu",
-             "--format=csv,noheader,nounits"],
+            [exe] + GPU_QUERY_ARGS,
             capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
-        name, total, used, util = [x.strip() for x in out.splitlines()[0].split(",")]
-        return {"name": name, "vram_total_mb": int(total), "vram_used_mb": int(used),
-                "util": int(util)}
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return parse_gpu_output(out)
     except Exception:
         return None
 

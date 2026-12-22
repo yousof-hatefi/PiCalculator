@@ -217,6 +217,40 @@ def test_save_partial_while_running_and_after_restart(d):
     assert len(s2) >= len(s1) and s2 == REF[: len(s2)]
 
 
+def test_live_save_before_any_block_is_nonfatal_and_run_continues(d):
+    """A SAVE command that arrives before the first block is ready must be a
+    non-fatal warning, not a terminal error that freezes the GUI."""
+    n = 500_000
+    ckp, out = ck.path_for(d, n), os.path.join(d, "early.txt")
+    part = os.path.join(d, "early_part.txt")
+    r = Run(n, ckp, out)
+    r.cmd.put(("save", part))                 # queued before the worker computes anything
+    m = r.wait_for({"warning", "error"})
+    assert m[0] == "warning" and "ذخیره" in m[1]
+    assert not os.path.exists(part) and "error" not in r.kinds()
+    while r.wait_for({"progress"})[1] < 100_000:
+        pass
+    r.cmd.put(("save", part))                 # the run is still alive and can save later
+    m = r.wait_for({"saved", "error"})
+    assert m[0] == "saved"
+    s = read(part)
+    assert len(s) == m[2] + 2 and s == REF[: len(s)]
+    m = r.wait_for({"done", "error"})
+    r.finish()
+    assert m[0] == "done" and "error" not in r.kinds()
+    assert read(out) == REF[: n + 2]
+
+
+def test_save_only_without_checkpoint_reports_fatal_error(d):
+    n = 100_000
+    out = os.path.join(d, "none.txt")
+    r = Run(n, ck.path_for(d, n), out, save_only=True)
+    m = r.wait_for({"error", "saved"})
+    r.finish()
+    assert m[0] == "error" and "پیدا نشد" in m[1]
+    assert not os.path.exists(out)
+
+
 def test_unlimited_mode_save_after_stop(d):
     ckp, out = ck.path_for(d, None), os.path.join(d, "u.txt")
     r = Run(None, ckp, out)

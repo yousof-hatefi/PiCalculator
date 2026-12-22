@@ -26,6 +26,7 @@ LN10 = math.log(10)
 LOG10_S_MIN = math.log10(13591409 - 1)   # lower bound of S (t_0 minus a tiny t_1)
 SAFETY_DIGITS = 60                  # margin on top of the analytic bound (see pi_digits)
 GUARD_BITS = 96                     # working precision above n*log2(10)
+DEFAULT_MAX_BLOCK_TERMS = 16384     # keeps PAUSE/STOP latency around 0.1-0.3 s
 
 
 # ----------------------------------------------------------------- binary splitting
@@ -54,6 +55,25 @@ def merge(x, y, need_p=True):
     P1, Q1, T1 = x
     P2, Q2, T2 = y
     return (P1 * P2 if need_p else None), Q1 * Q2, T1 * Q2 + P1 * T2
+
+
+# ----------------------------------------------------------------- block planning
+def plan_block_size(terms, max_block_terms=DEFAULT_MAX_BLOCK_TERMS):
+    """Choose a block size for ``terms`` total terms so that the number of blocks is a
+    power of two and all blocks have (nearly) identical length.
+
+    Equal-sized blocks let the stack reduction in the engine mirror a balanced binary
+    splitting tree, which is measurably faster than fixed 16384-term blocks (which
+    leave an unbalanced remainder) while keeping every block short enough for prompt
+    PAUSE/STOP handling.
+    """
+    terms = int(terms)
+    max_block_terms = max(1, int(max_block_terms))
+    if terms <= 0:
+        return max_block_terms
+    nblocks = (terms + max_block_terms - 1) // max_block_terms
+    pow2 = 1 << (nblocks - 1).bit_length()
+    return max(1, (terms + pow2 - 1) // pow2)
 
 
 # ----------------------------------------------------------------- error bound
@@ -98,7 +118,7 @@ def terms_needed(n):
 
 
 # ----------------------------------------------------------------- digit extraction
-def pi_digits(Q, T, n, k):
+def pi_digits(Q, T, n, k, stage_cb=None):
     """Return the string '3' + n decimals of pi (truncated, not rounded), computed from
     the final state (Q, T) after k terms, or raise if correctness cannot be certified.
 
@@ -111,26 +131,59 @@ def pi_digits(Q, T, n, k):
         pi * 2^prec  in  (pif - 1, pif + 2.04)  subset of  [pif - ERR, pif + ERR], ERR=4.
       The truncated digits are certified iff floor((pif-ERR)*10^n/2^prec) equals
       floor((pif+ERR)*10^n/2^prec); otherwise precision is raised (max 2 times).
+
+    ``stage_cb`` (optional) is called with 'sqrt', 'div' and 'decimal' as the work
+    proceeds, so a GUI can show what the long final phase is doing.  Callers that can
+    hand over ownership of Q and T should use pi_digits_owned() instead: it releases
+    them before the huge decimal string is allocated, lowering peak memory.
+    """
+    return pi_digits_owned([Q, T], n, k, stage_cb=stage_cb)
+
+
+def pi_digits_owned(holder, n, k, stage_cb=None):
+    """Like pi_digits(), but takes ``holder = [Q, T]`` and clears it immediately.
+
+    This lets the engine drop its own references to the huge integers before the
+    decimal conversion; inside this function Q and T are released as soon as the
+    certified fixed-point value has been obtained.
     """
     if n < 1:
         raise ValueError("n must be >= 1")
     if n > safe_digits(k):
         raise ValueError(f"only {safe_digits(k)} digits are certified after {k} terms; "
                          f"{n} requested")
+    Q, T = holder[0], holder[1]
+    holder.clear()
     ERR = 4
-    ten_n = mpz(10) ** n
     prec = int(n * LOG2_10) + GUARD_BITS
+    ten_n = None
     for _ in range(3):
         # truncation error of the series, in units of 2^-prec, must be < 1:
         #   pi * 2^prec * 10^(log10_rel_error_bound(k)) < 1
         if prec + math.log2(3.1416) + log10_rel_error_bound(k) * LOG2_10 >= -1:
             raise ArithmeticError("series truncation error not below 2^-prec")
+        if ten_n is None:
+            ten_n = mpz(10) ** n
+        if stage_cb:
+            stage_cb("sqrt")
         sq = isqrt(mpz(10005) << (2 * prec))
+        if stage_cb:
+            stage_cb("div")
         pif = (426880 * sq * Q) // T
+        del sq
         X = pif * ten_n
+        del pif
         lo = (X - ERR * ten_n) >> prec
         hi = (X + ERR * ten_n) >> prec
+        del X
         if lo == hi:
+            # Release every large temporary before allocating the decimal string.
+            Q = T = None
+            ten_n = None
+            hi = None
+            if stage_cb:
+                stage_cb("decimal")
             return str(lo)
+        del lo, hi
         prec += 32
     raise ArithmeticError("digits not certifiable at this boundary; increase terms")

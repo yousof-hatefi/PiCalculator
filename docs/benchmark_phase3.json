@@ -1,0 +1,222 @@
+{
+  "generated_at": "2026-12-20 09:11:59",
+  "hardware": {
+    "python": "3.12.0",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu_logical": 12,
+    "cpu_physical": 6,
+    "ram_gb": 23.82,
+    "gmpy2": "2.3.2",
+    "gmp": "GMP 6.3.0",
+    "engine": "phase3"
+  },
+  "reference": "reference/pi_1000000.txt",
+  "results": [
+    {
+      "digits": 1000000,
+      "workers_requested": 0,
+      "workers_auto": true,
+      "workers_used": [
+        1,
+        1,
+        1
+      ],
+      "block_size_terms": [
+        8815,
+        8815,
+        8815
+      ],
+      "repeat": 3,
+      "wall_s": [
+        0.9013994000000025,
+        0.9146584000000075,
+        0.8958726000000183
+      ],
+      "wall_median_s": 0.9013994000000025,
+      "wall_min_s": 0.8958726000000183,
+      "wall_max_s": 0.9146584000000075,
+      "active_median_s": 0.7340000000000373,
+      "compute_median_s": 0.2650000000000432,
+      "extract_median_s": 0.20300000000003138,
+      "write_median_s": 0.014999999999986358,
+      "peak_rss_gb": 0.0733642578125,
+      "digits_per_s_median": 1109386.138930198,
+      "all_ok": true,
+      "full_reference": true,
+      "agm_exact": null,
+      "prefix_chars_checked": null,
+      "verify": [
+        {
+          "bytes": 1000002,
+          "sha256": "dd382ef6a0c1e8d920fb72f482d74826251ab97709520bc24f913cd8eb5fc839",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 1000000,
+          "meta_certified": true,
+          "full_reference": true,
+          "prefix_ok": true,
+          "full_exact": true
+        },
+        {
+          "bytes": 1000002,
+          "sha256": "dd382ef6a0c1e8d920fb72f482d74826251ab97709520bc24f913cd8eb5fc839",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 1000000,
+          "meta_certified": true,
+          "full_reference": true,
+          "prefix_ok": true,
+          "full_exact": true
+        },
+        {
+          "bytes": 1000002,
+          "sha256": "dd382ef6a0c1e8d920fb72f482d74826251ab97709520bc24f913cd8eb5fc839",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 1000000,
+          "meta_certified": true,
+          "full_reference": true,
+          "prefix_ok": true,
+          "full_exact": true
+        }
+      ],
+      "stages": [
+        "fold",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "checkpoints_removed": true,
+      "warnings": []
+    },
+    {
+      "digits": 10000000,
+      "workers_requested": 0,
+      "workers_auto": true,
+      "workers_used": [
+        4,
+        4,
+        4
+      ],
+      "block_size_terms": [
+        11018,
+        11018,
+        11018
+      ],
+      "repeat": 3,
+      "wall_s": [
+        6.1945736000000124,
+        6.205444499999999,
+        6.295870900000011
+      ],
+      "wall_median_s": 6.205444499999999,
+      "wall_min_s": 6.1945736000000124,
+      "wall_max_s": 6.295870900000011,
+      "active_median_s": 6.0470000000000255,
+      "compute_median_s": 2.2040000000000077,
+      "extract_median_s": 3.4529999999999745,
+      "write_median_s": 0.03100000000000591,
+      "peak_rss_gb": 0.19558334350585938,
+      "digits_per_s_median": 1611488.1053242844,
+      "all_ok": true,
+      "full_reference": false,
+      "agm_exact": null,
+      "prefix_chars_checked": 1000002,
+      "verify": [
+        {
+          "bytes": 10000002,
+          "sha256": "46059c61a4de67d6c916fa958168789da324a03ee8a85c30e9ca292c3712eb25",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 10000000,
+          "meta_certified": true,
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        },
+        {
+          "bytes": 10000002,
+          "sha256": "46059c61a4de67d6c916fa958168789da324a03ee8a85c30e9ca292c3712eb25",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 10000000,
+          "meta_certified": true,
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        },
+        {
+          "bytes": 10000002,
+          "sha256": "46059c61a4de67d6c916fa958168789da324a03ee8a85c30e9ca292c3712eb25",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 10000000,
+          "meta_certified": true,
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        }
+      ],
+      "stages": [
+        "fold",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "checkpoints_removed": true,
+      "warnings": []
+    },
+    {
+      "digits": 100000000,
+      "workers_requested": 0,
+      "workers_auto": true,
+      "workers_used": [
+        6
+      ],
+      "block_size_terms": [
+        13773
+      ],
+      "repeat": 1,
+      "wall_s": [
+        95.81512469999996
+      ],
+      "wall_median_s": 95.81512469999996,
+      "wall_min_s": 95.81512469999996,
+      "wall_max_s": 95.81512469999996,
+      "active_median_s": 95.656,
+      "compute_median_s": 44.01600000000002,
+      "extract_median_s": 49.92099999999999,
+      "write_median_s": 0.20400000000000773,
+      "peak_rss_gb": 1.4166107177734375,
+      "digits_per_s_median": 1043676.562683637,
+      "all_ok": true,
+      "full_reference": false,
+      "agm_exact": null,
+      "prefix_chars_checked": 1000002,
+      "verify": [
+        {
+          "bytes": 100000002,
+          "sha256": "3dd4bc2392f543a8b4dff7634fb18da86e36c88cf35acb7b3fe7b70d864fa823",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 100000000,
+          "meta_certified": true,
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        }
+      ],
+      "stages": [
+        "fold",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "checkpoints_removed": true,
+      "warnings": []
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+*.bat text eol=crlf
+*.ico binary
+*.png binary
+reference/pi_1000000.txt -text

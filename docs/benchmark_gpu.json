@@ -1,0 +1,284 @@
+{
+  "generated_at": "2026-12-21 14:59:38",
+  "hardware": {
+    "python": "3.12.0",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu_logical": 12,
+    "cpu_physical": 6,
+    "ram_gb": 23.82,
+    "gmpy2": "2.3.2",
+    "gmp": "GMP 6.3.0",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 5050",
+      "total_gb": 7.96,
+      "free_gb": 6.9,
+      "cc": "12.0",
+      "cupy": "14.3.0"
+    },
+    "cupy": "14.3.0",
+    "cuda_runtime": 12090,
+    "engine": "gpu",
+    "gpu_tuning": {
+      "GPU_MIN_BYTES": 524288,
+      "UNBALANCED_MIN": 131072,
+      "DEFAULT_LEAF_TERMS": 4096,
+      "max_fft_log2_default": 26
+    }
+  },
+  "reference": "C:\\Users\\Paradise\\Desktop\\Project\\Active Projects\\GANG\\PiCalculator_phase3\\PiCalculator\\reference\\pi_1000000.txt",
+  "results": [
+    {
+      "digits": 1000000,
+      "backend": "gpu",
+      "device": [
+        "NVIDIA GeForce RTX 5050",
+        "NVIDIA GeForce RTX 5050"
+      ],
+      "max_fft_log2": [
+        26,
+        26
+      ],
+      "repeat": 2,
+      "wall_s": [
+        1.8315010000078473,
+        1.7290811999992002
+      ],
+      "wall_median_s": 1.7802911000035238,
+      "wall_min_s": 1.7290811999992002,
+      "wall_max_s": 1.8315010000078473,
+      "active_median_s": 1.5360953000053996,
+      "compute_median_s": 1.5214545499984524,
+      "write_median_s": 0.0146407500069472,
+      "peak_rss_gb": 0.31815338134765625,
+      "peak_vram_gb": 0.1396484375,
+      "digits_per_s_median": 561705.8918050091,
+      "all_ok": true,
+      "full_reference": true,
+      "agm_exact": null,
+      "prefix_chars_checked": null,
+      "verify": [
+        {
+          "bytes": 1000002,
+          "sha256": "dd382ef6a0c1e8d920fb72f482d74826251ab97709520bc24f913cd8eb5fc839",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 1000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": true,
+          "prefix_ok": true,
+          "full_exact": true
+        },
+        {
+          "bytes": 1000002,
+          "sha256": "dd382ef6a0c1e8d920fb72f482d74826251ab97709520bc24f913cd8eb5fc839",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 1000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": true,
+          "prefix_ok": true,
+          "full_exact": true
+        }
+      ],
+      "stages": [
+        "split",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "progress_events": 27,
+      "frac_monotonic": false,
+      "checkpoints_removed": true,
+      "warnings": []
+    },
+    {
+      "digits": 10000000,
+      "backend": "gpu",
+      "device": [
+        "NVIDIA GeForce RTX 5050",
+        "NVIDIA GeForce RTX 5050"
+      ],
+      "max_fft_log2": [
+        26,
+        26
+      ],
+      "repeat": 2,
+      "wall_s": [
+        6.83767630001239,
+        6.8048764999985
+      ],
+      "wall_median_s": 6.821276400005445,
+      "wall_min_s": 6.8048764999985,
+      "wall_max_s": 6.83767630001239,
+      "active_median_s": 6.574938049998309,
+      "compute_median_s": 6.532756200002041,
+      "write_median_s": 0.042181849996268284,
+      "peak_rss_gb": 0.8576240539550781,
+      "peak_vram_gb": 1.0009765625,
+      "digits_per_s_median": 1466001.2897281244,
+      "all_ok": true,
+      "full_reference": false,
+      "agm_exact": null,
+      "prefix_chars_checked": 1000002,
+      "verify": [
+        {
+          "bytes": 10000002,
+          "sha256": "b422d6cc3557b52407dffa4dd3052a7f0821b16f2d88ee11f42a13f0e240a350",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 10000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        },
+        {
+          "bytes": 10000002,
+          "sha256": "b422d6cc3557b52407dffa4dd3052a7f0821b16f2d88ee11f42a13f0e240a350",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 10000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        }
+      ],
+      "stages": [
+        "split",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "progress_events": 42,
+      "frac_monotonic": false,
+      "checkpoints_removed": true,
+      "warnings": []
+    },
+    {
+      "digits": 50000000,
+      "backend": "gpu",
+      "device": [
+        "NVIDIA GeForce RTX 5050",
+        "NVIDIA GeForce RTX 5050"
+      ],
+      "max_fft_log2": [
+        26,
+        26
+      ],
+      "repeat": 2,
+      "wall_s": [
+        38.46941050000896,
+        36.774789199989755
+      ],
+      "wall_median_s": 37.62209984999936,
+      "wall_min_s": 36.774789199989755,
+      "wall_max_s": 38.46941050000896,
+      "active_median_s": 37.368278900001314,
+      "compute_median_s": 37.242202800000086,
+      "write_median_s": 0.12607610000122804,
+      "peak_rss_gb": 2.3243255615234375,
+      "peak_vram_gb": 4.4853515625,
+      "digits_per_s_median": 1329006.0948046963,
+      "all_ok": true,
+      "full_reference": false,
+      "agm_exact": null,
+      "prefix_chars_checked": 1000002,
+      "verify": [
+        {
+          "bytes": 50000002,
+          "sha256": "4baa8b1252a561be9961823b65a6a0a99cd39acbd3b602933d00554b6915034b",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 50000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        },
+        {
+          "bytes": 50000002,
+          "sha256": "4baa8b1252a561be9961823b65a6a0a99cd39acbd3b602933d00554b6915034b",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 50000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        }
+      ],
+      "stages": [
+        "split",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "progress_events": 54,
+      "frac_monotonic": false,
+      "checkpoints_removed": true,
+      "warnings": []
+    },
+    {
+      "digits": 100000000,
+      "backend": "gpu",
+      "device": [
+        "NVIDIA GeForce RTX 5050"
+      ],
+      "max_fft_log2": [
+        26
+      ],
+      "repeat": 1,
+      "wall_s": [
+        85.30167050000455
+      ],
+      "wall_median_s": 85.30167050000455,
+      "wall_min_s": 85.30167050000455,
+      "wall_max_s": 85.30167050000455,
+      "active_median_s": 85.05055800000264,
+      "compute_median_s": 84.8183338999952,
+      "write_median_s": 0.23222410000744276,
+      "peak_rss_gb": 4.147377014160156,
+      "peak_vram_gb": 4.958984375,
+      "digits_per_s_median": 1172309.984245791,
+      "all_ok": true,
+      "full_reference": false,
+      "agm_exact": null,
+      "prefix_chars_checked": 1000002,
+      "verify": [
+        {
+          "bytes": 100000002,
+          "sha256": "3dd4bc2392f543a8b4dff7634fb18da86e36c88cf35acb7b3fe7b70d864fa823",
+          "length_ok": true,
+          "meta_sha256_matches": true,
+          "meta_digits_saved": 100000000,
+          "meta_certified": true,
+          "meta_backend": "gpu",
+          "full_reference": false,
+          "prefix_ok": true,
+          "prefix_chars_checked": 1000002
+        }
+      ],
+      "stages": [
+        "split",
+        "sqrt",
+        "div",
+        "decimal",
+        "write"
+      ],
+      "progress_events": 61,
+      "frac_monotonic": false,
+      "checkpoints_removed": true,
+      "warnings": []
+    }
+  ]
+}

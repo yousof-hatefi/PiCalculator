@@ -15,6 +15,7 @@ No pickle is used for new files. A restricted reader imports the legacy pickle f
 """
 import hashlib
 import json
+import math
 import os
 import pickle
 import struct
@@ -27,6 +28,7 @@ from pi_io import fsync_dir
 MAGIC = b"PICKPT01"
 FORMAT_VERSION = 1
 ALGORITHM = "chudnovsky-bs-stack-v1"
+MAX_HEADER_BYTES = 64 * 1024 * 1024      # sanity bound for a corrupt header length
 
 
 class CheckpointError(Exception):
@@ -39,6 +41,11 @@ def path_for(directory, target):
     return os.path.join(directory, f"progress_{'max' if target is None else target}.ckpt")
 
 
+def _byte_len(x):
+    x = mpz(x)
+    return (x.bit_length() + 8) // 8
+
+
 def _to_bytes(x):
     x = mpz(x)
     return x.to_bytes((x.bit_length() + 8) // 8, "little", signed=True)
@@ -49,31 +56,39 @@ def _from_bytes(b):
 
 
 def save(path, target, entries, active_seconds, block_terms):
-    """entries: list of (a, b, P, Q, T), contiguous from 0. Returns bytes written."""
+    """entries: list of (a, b, P, Q, T), contiguous from 0. Returns bytes written.
+
+    Integers are serialized one at a time while streaming to the temporary file, so
+    the checkpoint never holds an extra in-memory copy of every P/Q/T at once.
+    """
     if not entries or entries[0][0] != 0 or any(
             entries[i][1] != entries[i + 1][0] for i in range(len(entries) - 1)):
         raise CheckpointError("entries must be non-empty and contiguous from 0")
-    blobs, hdr_entries = [], []
+    hdr_entries, payload_len = [], 0
     for a, b, P, Q, T in entries:
-        bp, bq, bt = _to_bytes(P), _to_bytes(Q), _to_bytes(T)
-        hdr_entries.append({"a": a, "b": b, "np": len(bp), "nq": len(bq), "nt": len(bt)})
-        blobs.extend((bp, bq, bt))
+        lens = (_byte_len(P), _byte_len(Q), _byte_len(T))
+        hdr_entries.append({"a": int(a), "b": int(b), "np": lens[0], "nq": lens[1],
+                            "nt": lens[2]})
+        payload_len += sum(lens)
     header = json.dumps({
         "format": FORMAT_VERSION, "algorithm": ALGORITHM, "target": target,
-        "block_terms": block_terms, "k": entries[-1][1],
-        "active_seconds": active_seconds,
+        "block_terms": int(block_terms), "k": int(entries[-1][1]),
+        "active_seconds": float(active_seconds),
         "created": time.strftime("%Y-%m-%d %H:%M:%S"), "entries": hdr_entries,
     }).encode("utf-8")
     head = MAGIC + struct.pack("<I", len(header)) + header
-    h = hashlib.sha256(head)
+    h = hashlib.sha256()
+    h.update(head)
     tmp, prev = path + ".tmp", path + ".prev"
-    total = len(head) + 32
+    total = len(head) + payload_len + 32
     with open(tmp, "wb", buffering=1 << 20) as f:
         f.write(head)
-        for b in blobs:
-            h.update(b)
-            f.write(b)
-            total += len(b)
+        for _, _, P, Q, T in entries:
+            for val in (P, Q, T):
+                blob = _to_bytes(val)
+                h.update(blob)
+                f.write(blob)
+                del blob
         f.write(h.digest())
         f.flush()
         os.fsync(f.fileno())
@@ -84,40 +99,80 @@ def save(path, target, entries, active_seconds, block_terms):
     return total
 
 
+def _req_int(d, key, positive=False):
+    v = d.get(key)
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise CheckpointError(f"bad or missing header field: {key}")
+    if positive and v <= 0:
+        raise CheckpointError(f"header field {key} must be positive")
+    return v
+
+
 def _parse(path, target):
     """Return dict(entries, k, active_seconds, block_terms) or raise CheckpointError."""
     with open(path, "rb") as f:
         data = f.read()
-    if len(data) < len(MAGIC) + 4 + 32 or data[:8] != MAGIC:
+    if len(data) < len(MAGIC) + 4 + 2 + 32 or data[:len(MAGIC)] != MAGIC:
         raise CheckpointError("bad magic or too short")
     if hashlib.sha256(memoryview(data)[:-32]).digest() != data[-32:]:
         raise CheckpointError("checksum mismatch")
-    (hl,) = struct.unpack_from("<I", data, 8)
+    (hl,) = struct.unpack_from("<I", data, len(MAGIC))
+    body_end = len(data) - 32
+    if hl < 2 or hl > MAX_HEADER_BYTES or len(MAGIC) + 4 + hl > body_end:
+        raise CheckpointError("bad header length")
     try:
         hdr = json.loads(data[12:12 + hl].decode("utf-8"))
-    except ValueError as e:
-        raise CheckpointError(f"bad header: {e}")
-    if hdr.get("format") != FORMAT_VERSION or hdr.get("algorithm") != ALGORITHM:
-        raise CheckpointError(f"unsupported format {hdr.get('format')}/{hdr.get('algorithm')}")
-    if hdr.get("target") != target:
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise CheckpointError(f"bad header: {e}") from e
+    if not isinstance(hdr, dict):
+        raise CheckpointError("bad header: not an object")
+    fmt = hdr.get("format")
+    if (isinstance(fmt, bool) or fmt != FORMAT_VERSION
+            or hdr.get("algorithm") != ALGORITHM):
+        raise CheckpointError(f"unsupported format {fmt}/{hdr.get('algorithm')}")
+    stored_target = hdr.get("target")
+    if stored_target is not None and (
+            isinstance(stored_target, bool) or not isinstance(stored_target, int)):
+        raise CheckpointError("bad target field")
+    if (stored_target is None) != (target is None) or (
+            stored_target is not None and stored_target != target):
         raise CheckpointError("target mismatch")
+    k = _req_int(hdr, "k", positive=True)
+    active = hdr.get("active_seconds")
+    if (isinstance(active, bool) or not isinstance(active, (int, float))
+            or not math.isfinite(active) or active < 0):
+        raise CheckpointError("bad active_seconds")
+    block_terms = hdr.get("block_terms")
+    if block_terms is not None:
+        if isinstance(block_terms, bool) or not isinstance(block_terms, int) or block_terms <= 0:
+            raise CheckpointError("bad block_terms")
+    raw_entries = hdr.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise CheckpointError("bad entries list")
     pos, entries, prev_b = 12 + hl, [], 0
-    for e in hdr["entries"]:
-        if e["a"] != prev_b or e["b"] <= e["a"]:
-            raise CheckpointError("non-contiguous entries")
-        vals = []
-        for key in ("np", "nq", "nt"):
-            n = e[key]
-            if pos + n > len(data) - 32:
-                raise CheckpointError("payload too short")
-            vals.append(_from_bytes(data[pos:pos + n]))
-            pos += n
-        entries.append((e["a"], e["b"], *vals))
-        prev_b = e["b"]
-    if pos != len(data) - 32 or not entries or hdr["k"] != prev_b:
+    try:
+        for e in raw_entries:
+            if not isinstance(e, dict):
+                raise CheckpointError("bad entry")
+            a = _req_int(e, "a")
+            b = _req_int(e, "b")
+            if a != prev_b or b <= a:
+                raise CheckpointError("non-contiguous entries")
+            vals = []
+            for key in ("np", "nq", "nt"):
+                n = _req_int(e, key, positive=True)
+                if pos + n > body_end:
+                    raise CheckpointError("payload too short")
+                vals.append(_from_bytes(data[pos:pos + n]))
+                pos += n
+            entries.append((a, b, *vals))
+            prev_b = b
+    except (KeyError, TypeError, ValueError, OverflowError, struct.error) as e:
+        raise CheckpointError(f"bad entry data: {e}") from e
+    if pos != body_end or not entries or k != prev_b:
         raise CheckpointError("size/k inconsistency")
-    return {"entries": entries, "k": hdr["k"], "active_seconds": hdr["active_seconds"],
-            "block_terms": hdr["block_terms"]}
+    return {"entries": entries, "k": k, "active_seconds": float(active),
+            "block_terms": block_terms}
 
 
 class _NoGlobals(pickle.Unpickler):
@@ -130,15 +185,25 @@ def _parse_legacy(path, target):
     only dict/int/bytes needs no globals, so any global reference is rejected."""
     with open(path, "rb") as f:
         d = _NoGlobals(f).load()
-    if not isinstance(d, dict) or d.get("target") != target or not isinstance(d.get("k"), int):
+    if not isinstance(d, dict) or d.get("target") != target:
         raise CheckpointError("legacy checkpoint does not match target")
-    P, Q, T = (from_binary(d[x]) for x in ("P", "Q", "T"))
-    return {"entries": [(0, d["k"], mpz(P), mpz(Q), mpz(T))], "k": d["k"],
+    k = d.get("k")
+    if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+        raise CheckpointError("bad legacy k")
+    blobs = [d.get(x) for x in ("P", "Q", "T")]
+    if not all(isinstance(x, (bytes, bytearray)) for x in blobs):
+        raise CheckpointError("bad legacy payload")
+    P, Q, T = (from_binary(x) for x in blobs)
+    return {"entries": [(0, k, mpz(P), mpz(Q), mpz(T))], "k": k,
             "active_seconds": 0.0, "block_terms": None, "legacy": True}
 
 
 def _quarantine(path):
-    dst = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+    base = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+    dst, i = base, 1
+    while os.path.exists(dst):              # never overwrite an earlier corrupt copy
+        dst = f"{base}-{i}"
+        i += 1
     try:
         os.replace(path, dst)
         return dst
