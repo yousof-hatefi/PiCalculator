@@ -37,22 +37,27 @@ def test_plan_block_size_properties():
     assert plan_block_size(16384) == 16384
     assert plan_block_size(16385) == 8193
     assert plan_block_size(100, max_block_terms=10) == 7
-    assert plan_block_size(161, max_block_terms=10) == 6       # nblocks=17 -> pow2=32
+    assert plan_block_size(161, max_block_terms=10) == 6       # ceil(161/10)=17 -> pow2=32
 
-    # The real targets must give a power-of-two number of equally sized blocks.
-    for n in (1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 12_345_678):
+    # Blocks are capped and cover the whole term range.  The block count is
+    # deliberately NOT promised to be a power of two (see the 5-billion target).
+    for n in (1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 12_345_678,
+              5_000_000_000, 10_000_000_000, 100_000_000_000):
         terms = terms_needed(n)
         b = plan_block_size(terms)
         assert 1 <= b <= 16384
         nblocks = (terms + b - 1) // b
-        assert nblocks & (nblocks - 1) == 0, (n, terms, b, nblocks)
         assert (nblocks - 1) * b < terms <= nblocks * b
         for a in range(0, terms, b):
             assert 1 <= min(a + b, terms) - a <= 16384
+    terms = terms_needed(5_000_000_000)
+    b = plan_block_size(terms)
+    assert (terms + b - 1) // b == 32767 and 32767 & 32766 != 0
 
 
 def test_plan_block_size_small_max_exact_values():
-    # max=10, terms=101 -> nblocks=11 -> pow2=16 -> block=ceil(101/16)=7
+    # max=10, terms=101 -> ceil(101/10)=11 -> pow2=16 -> block=ceil(101/16)=7
+    # (the resulting plan has 15 blocks, not 16; only the cap is guaranteed)
     assert plan_block_size(101, max_block_terms=10) == 7
     # max=10, terms=100 -> nblocks=10 -> pow2=16 -> block=7
     assert plan_block_size(100, max_block_terms=10) == 7
@@ -128,6 +133,20 @@ def test_cleanup_temp_files_removes_only_own_pid(tmp_path):
     pi_io.cleanup_temp_files(out, 123)         # no error when nothing exists
 
 
+def test_cleanup_temp_files_all_pids_only_matches_exact_output(tmp_path):
+    out = str(tmp_path / "pi.txt")
+    other = str(tmp_path / "other.txt")
+    for p in (out, other):
+        for pid in (11, 22):
+            open(f"{p}.tmp-{pid}", "w").write("x")
+            open(f"{p}.meta.json.tmp-{pid}", "w").write("x")
+    pi_io.cleanup_temp_files(out, None)
+    left = sorted(os.listdir(tmp_path))
+    expected = sorted([f"{os.path.basename(other)}.tmp-{pid}" for pid in (11, 22)] +
+                      [f"{os.path.basename(other)}.meta.json.tmp-{pid}" for pid in (11, 22)])
+    assert left == expected
+
+
 def test_write_pi_output_meta_and_cleanup_of_failed_meta(tmp_path, monkeypatch):
     p = str(tmp_path / "pi.txt")
     sha = pi_io.write_pi_output(p, "3" + REF[1:101], {"target": 100})
@@ -135,6 +154,59 @@ def test_write_pi_output_meta_and_cleanup_of_failed_meta(tmp_path, monkeypatch):
     assert open(p, encoding="ascii").read() == "3." + REF[1:101]
     assert meta["digits_saved"] == 100 and meta["sha256"] == sha and meta["target"] == 100
     assert meta["bytes"] == len(open(p, "rb").read())
+
+    # A failure while preparing the metadata must leave BOTH previous files intact.
+    old_body, old_meta = open(p, "rb").read(), open(p + ".meta.json", "rb").read()
+    real_open = open
+    pid = os.getpid()
+
+    def fail_meta_writer(file, mode="r", *a, **kw):
+        if "w" in mode and str(file).endswith(f".meta.json.tmp-{pid}"):
+            raise OSError(28, "simulated disk full while writing meta")
+        return real_open(file, mode, *a, **kw)
+
+    monkeypatch.setattr("builtins.open", fail_meta_writer)
+    with pytest.raises(OSError):
+        pi_io.write_pi_output(p, "3" + REF[1:201], {"target": 200})
+    monkeypatch.undo()
+    assert open(p, "rb").read() == old_body
+    assert open(p + ".meta.json", "rb").read() == old_meta
+    assert sorted(os.listdir(tmp_path)) == ["pi.txt", "pi.txt.meta.json"]
+
+
+def test_write_pi_output_rolls_back_if_meta_replace_fails(tmp_path, monkeypatch):
+    p = str(tmp_path / "pi.txt")
+    pi_io.write_pi_output(p, "3" + REF[1:101], {"target": 100})
+    old_body, old_meta = open(p, "rb").read(), open(p + ".meta.json", "rb").read()
+    real_replace = os.replace
+
+    def fail_meta_replace(src, dst):
+        if str(dst).endswith(".meta.json"):
+            raise OSError(5, "simulated meta rename failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(pi_io.os, "replace", fail_meta_replace)
+    with pytest.raises(OSError):
+        pi_io.write_pi_output(p, "3" + REF[1:201], {"target": 200})
+    monkeypatch.undo()
+    assert open(p, "rb").read() == old_body
+    assert open(p + ".meta.json", "rb").read() == old_meta
+    assert sorted(os.listdir(tmp_path)) == ["pi.txt", "pi.txt.meta.json"]
+
+
+def test_write_pi_output_cancel_is_atomic(tmp_path):
+    p = str(tmp_path / "pi.txt")
+    digits = "3" + "1" * (pi_io.OUTPUT_CHUNK_CHARS + 100)
+    calls = {"n": 0}
+
+    def cancel():
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    with pytest.raises(pi_io.OutputCancelled):
+        pi_io.write_pi_output(p, digits, {"target": len(digits) - 1}, cancel=cancel)
+    assert calls["n"] >= 2
+    assert os.listdir(tmp_path) == []
 
 
 # ============================================================ pi_checkpoint schema
@@ -273,6 +345,68 @@ def test_checkpoint_quarantines_schema_corruption_but_not_target_mismatch(tmp_pa
     assert any("another target" in n for n in notes)
 
 
+@pytest.mark.parametrize("mutate", [
+    lambda h: h.pop("created"),
+    lambda h: h.update(created=None),
+    lambda h: h.update(created=""),
+    lambda h: h.update(created=123),
+    lambda h: h.update(created="not-a-date"),
+    lambda h: h.update(created="2026-13-45 99:99:99"),
+    lambda h: h.update(created="\u06f2\u06f0\u06f2\u06f6-\u06f1\u06f2-\u06f3\u06f1 \u06f1\u06f2:\u06f0\u06f0:\u06f0\u06f0"),
+    lambda h: h.update(block_terms=16385),
+    lambda h: h.update(block_terms=1_000_000),
+])
+def test_checkpoint_rejects_bad_created_and_huge_block_terms(tmp_path, mutate):
+    p = _fresh(tmp_path)
+    _mutate_ckpt(p, mutate_header=mutate)
+    with pytest.raises(ck.CheckpointError):
+        ck._parse(p, 1000)
+
+
+def test_checkpoint_accepts_max_block_terms_boundary(tmp_path):
+    p = str(tmp_path / "maxblock.ckpt")
+    ck.save(p, 1000, _sample_entries(), 1.0, ck.MAX_BLOCK_TERMS)
+    st, notes = ck.load(p, 1000)
+    assert ck.MAX_BLOCK_TERMS == 16384
+    assert st is not None and st["block_terms"] == ck.MAX_BLOCK_TERMS and not notes
+
+
+@pytest.mark.parametrize("bad", [0, -1, 16385, True, "40", 40.0])
+def test_checkpoint_save_rejects_invalid_block_terms(tmp_path, bad):
+    p = str(tmp_path / "badblock.ckpt")
+    with pytest.raises(ck.CheckpointError):
+        ck.save(p, 1000, _sample_entries(), 1.0, bad)
+    assert not os.path.exists(p)
+
+
+def test_checkpoint_parse_does_not_read_whole_file_into_memory(tmp_path, monkeypatch):
+    p = _fresh(tmp_path, "stream.ckpt")
+    real_open = open
+
+    class NoUnboundedRead:
+        def __init__(self, f):
+            self._f = f
+        def read(self, n=-1):
+            if n is None or n < 0:
+                raise AssertionError("checkpoint parser issued an unbounded read")
+            return self._f.read(n)
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+        def __exit__(self, *a):
+            return self._f.__exit__(*a)
+
+    def guarded_open(file, *a, **kw):
+        f = real_open(file, *a, **kw)
+        return NoUnboundedRead(f) if str(file) == p else f
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    st, notes = ck.load(p, 1000)
+    assert st is not None and st["k"] == 80 and not notes
+
+
 def test_checkpoint_quarantine_never_overwrites_an_earlier_corrupt_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(ck.time, "strftime", lambda fmt: "20260101-000000")
     p = _fresh(tmp_path, "same.ckpt")
@@ -324,11 +458,17 @@ def test_resource_estimates_follow_documented_formulas():
     assert pi_engine.estimate_checkpoint_bytes(t) == int(t * 3)
     assert pi_engine.estimate_checkpoint_bytes(0) == 3
     assert pi_engine.estimate_disk_bytes(t) == int(t * 1.15 + 3 * t * 3 + 4 * 2**20)
+    old_bytes = 5_000_000
+    assert pi_engine.estimate_disk_bytes(t, existing_bytes=old_bytes) == \
+        int(t * 1.15 + 3 * t * 3 + 4 * 2**20) + old_bytes
     est = pi_engine.estimate_resources(t)
     assert est["ram_gb"] == pytest.approx(pi_engine.estimate_ram_bytes(t) / 2**30)
     assert est["disk_gb"] == pytest.approx(pi_engine.estimate_disk_bytes(t) / 2**30)
     assert est["checkpoint_gb"] == pytest.approx(pi_engine.estimate_checkpoint_bytes(t) / 2**30)
     assert est["disk_gb"] > est["checkpoint_gb"] > 0
+    est_old = pi_engine.estimate_resources(t, existing_bytes=old_bytes)
+    assert est_old["disk_gb"] == pytest.approx(est["disk_gb"] + old_bytes / 2**30)
+    assert pi_engine.estimate_disk_bytes(t, existing_bytes=-5) == pi_engine.estimate_disk_bytes(t)
 
 
 def test_auto_workers_thresholds(monkeypatch):

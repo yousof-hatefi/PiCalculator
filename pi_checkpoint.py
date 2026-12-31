@@ -13,11 +13,13 @@ checksummed generation exists on disk; load() picks the valid one with the large
 Corrupt files are never deleted: they are renamed to *.corrupt-<time> for inspection.
 No pickle is used for new files. A restricted reader imports the legacy pickle format.
 """
+import datetime
 import hashlib
 import json
 import math
 import os
 import pickle
+import re
 import struct
 import time
 
@@ -29,6 +31,9 @@ MAGIC = b"PICKPT01"
 FORMAT_VERSION = 1
 ALGORITHM = "chudnovsky-bs-stack-v1"
 MAX_HEADER_BYTES = 64 * 1024 * 1024      # sanity bound for a corrupt header length
+MAX_BLOCK_TERMS = 16384                  # same upper bound the engine accepts
+_CREATED_FORMAT = "%Y-%m-%d %H:%M:%S"
+_CREATED_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\Z")
 
 
 class CheckpointError(Exception):
@@ -61,6 +66,9 @@ def save(path, target, entries, active_seconds, block_terms):
     Integers are serialized one at a time while streaming to the temporary file, so
     the checkpoint never holds an extra in-memory copy of every P/Q/T at once.
     """
+    if isinstance(block_terms, bool) or not isinstance(block_terms, int) or not (
+            1 <= block_terms <= MAX_BLOCK_TERMS):
+        raise CheckpointError("bad block_terms")
     if not entries or entries[0][0] != 0 or any(
             entries[i][1] != entries[i + 1][0] for i in range(len(entries) - 1)):
         raise CheckpointError("entries must be non-empty and contiguous from 0")
@@ -108,69 +116,114 @@ def _req_int(d, key, positive=False):
     return v
 
 
+def _valid_created(value):
+    if not isinstance(value, str) or not _CREATED_RE.match(value):
+        return False
+    try:
+        datetime.datetime.strptime(value, _CREATED_FORMAT)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse(path, target):
-    """Return dict(entries, k, active_seconds, block_terms) or raise CheckpointError."""
+    """Return dict(entries, k, active_seconds, block_terms) or raise CheckpointError.
+
+    The file is streamed: checksum verification reads fixed-size chunks and each
+    integer payload is read individually, so parsing never loads a whole checkpoint
+    (or all of its integers) into memory at once.
+    """
     with open(path, "rb") as f:
-        data = f.read()
-    if len(data) < len(MAGIC) + 4 + 2 + 32 or data[:len(MAGIC)] != MAGIC:
-        raise CheckpointError("bad magic or too short")
-    if hashlib.sha256(memoryview(data)[:-32]).digest() != data[-32:]:
-        raise CheckpointError("checksum mismatch")
-    (hl,) = struct.unpack_from("<I", data, len(MAGIC))
-    body_end = len(data) - 32
-    if hl < 2 or hl > MAX_HEADER_BYTES or len(MAGIC) + 4 + hl > body_end:
-        raise CheckpointError("bad header length")
-    try:
-        hdr = json.loads(data[12:12 + hl].decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as e:
-        raise CheckpointError(f"bad header: {e}") from e
-    if not isinstance(hdr, dict):
-        raise CheckpointError("bad header: not an object")
-    fmt = hdr.get("format")
-    if (isinstance(fmt, bool) or fmt != FORMAT_VERSION
-            or hdr.get("algorithm") != ALGORITHM):
-        raise CheckpointError(f"unsupported format {fmt}/{hdr.get('algorithm')}")
-    stored_target = hdr.get("target")
-    if stored_target is not None and (
-            isinstance(stored_target, bool) or not isinstance(stored_target, int)):
-        raise CheckpointError("bad target field")
-    if (stored_target is None) != (target is None) or (
-            stored_target is not None and stored_target != target):
-        raise CheckpointError("target mismatch")
-    k = _req_int(hdr, "k", positive=True)
-    active = hdr.get("active_seconds")
-    if (isinstance(active, bool) or not isinstance(active, (int, float))
-            or not math.isfinite(active) or active < 0):
-        raise CheckpointError("bad active_seconds")
-    block_terms = hdr.get("block_terms")
-    if block_terms is not None:
-        if isinstance(block_terms, bool) or not isinstance(block_terms, int) or block_terms <= 0:
-            raise CheckpointError("bad block_terms")
-    raw_entries = hdr.get("entries")
-    if not isinstance(raw_entries, list) or not raw_entries:
-        raise CheckpointError("bad entries list")
-    pos, entries, prev_b = 12 + hl, [], 0
-    try:
-        for e in raw_entries:
-            if not isinstance(e, dict):
-                raise CheckpointError("bad entry")
-            a = _req_int(e, "a")
-            b = _req_int(e, "b")
-            if a != prev_b or b <= a:
-                raise CheckpointError("non-contiguous entries")
-            vals = []
-            for key in ("np", "nq", "nt"):
-                n = _req_int(e, key, positive=True)
-                if pos + n > body_end:
-                    raise CheckpointError("payload too short")
-                vals.append(_from_bytes(data[pos:pos + n]))
-                pos += n
-            entries.append((a, b, *vals))
-            prev_b = b
-    except (KeyError, TypeError, ValueError, OverflowError, struct.error) as e:
-        raise CheckpointError(f"bad entry data: {e}") from e
-    if pos != body_end or not entries or k != prev_b:
-        raise CheckpointError("size/k inconsistency")
+        size = os.fstat(f.fileno()).st_size
+        min_size = len(MAGIC) + 4 + 2 + 32
+        if size < min_size:
+            raise CheckpointError("bad magic or too short")
+        prefix = f.read(len(MAGIC) + 4)
+        if len(prefix) != len(MAGIC) + 4 or prefix[:len(MAGIC)] != MAGIC:
+            raise CheckpointError("bad magic or too short")
+        # Pass 1: SHA-256 over everything except the trailing 32-byte digest.
+        f.seek(0)
+        h = hashlib.sha256()
+        remaining = size - 32
+        while remaining > 0:
+            chunk = f.read(min(1 << 20, remaining))
+            if not chunk:
+                raise CheckpointError("bad magic or too short")
+            h.update(chunk)
+            remaining -= len(chunk)
+        stored = f.read(32)
+        if len(stored) != 32 or h.digest() != stored:
+            raise CheckpointError("checksum mismatch")
+        (hl,) = struct.unpack_from("<I", prefix, len(MAGIC))
+        body_end = size - 32
+        if hl < 2 or hl > MAX_HEADER_BYTES or len(MAGIC) + 4 + hl > body_end:
+            raise CheckpointError("bad header length")
+        # Pass 2: bounded reads of the header and each entry payload.
+        f.seek(len(MAGIC) + 4)
+        raw_hdr = f.read(hl)
+        if len(raw_hdr) != hl:
+            raise CheckpointError("bad header length")
+        try:
+            hdr = json.loads(raw_hdr.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as e:
+            raise CheckpointError(f"bad header: {e}") from e
+        del raw_hdr
+        if not isinstance(hdr, dict):
+            raise CheckpointError("bad header: not an object")
+        fmt = hdr.get("format")
+        if (isinstance(fmt, bool) or fmt != FORMAT_VERSION
+                or hdr.get("algorithm") != ALGORITHM):
+            raise CheckpointError(f"unsupported format {fmt}/{hdr.get('algorithm')}")
+        stored_target = hdr.get("target")
+        if stored_target is not None and (
+                isinstance(stored_target, bool) or not isinstance(stored_target, int)):
+            raise CheckpointError("bad target field")
+        if (stored_target is None) != (target is None) or (
+                stored_target is not None and stored_target != target):
+            raise CheckpointError("target mismatch")
+        k = _req_int(hdr, "k", positive=True)
+        active = hdr.get("active_seconds")
+        if (isinstance(active, bool) or not isinstance(active, (int, float))
+                or not math.isfinite(active) or active < 0):
+            raise CheckpointError("bad active_seconds")
+        if not _valid_created(hdr.get("created")):
+            raise CheckpointError("bad created timestamp")
+        block_terms = hdr.get("block_terms")
+        if block_terms is not None:
+            if (isinstance(block_terms, bool) or not isinstance(block_terms, int)
+                    or not (1 <= block_terms <= MAX_BLOCK_TERMS)):
+                raise CheckpointError("bad block_terms")
+        raw_entries = hdr.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            raise CheckpointError("bad entries list")
+        pos, entries, prev_b = 12 + hl, [], 0
+        try:
+            for e in raw_entries:
+                if not isinstance(e, dict):
+                    raise CheckpointError("bad entry")
+                a = _req_int(e, "a")
+                b = _req_int(e, "b")
+                if a != prev_b or b <= a:
+                    raise CheckpointError("non-contiguous entries")
+                vals = []
+                for key in ("np", "nq", "nt"):
+                    n = _req_int(e, key, positive=True)
+                    if n > body_end - pos:
+                        raise CheckpointError("payload too short")
+                    blob = f.read(n)
+                    if len(blob) != n:
+                        raise CheckpointError("payload too short")
+                    vals.append(_from_bytes(blob))
+                    del blob
+                    pos += n
+                entries.append((a, b, *vals))
+                prev_b = b
+        except CheckpointError:
+            raise
+        except (KeyError, TypeError, ValueError, OverflowError, struct.error) as e:
+            raise CheckpointError(f"bad entry data: {e}") from e
+        if pos != body_end or not entries or k != prev_b:
+            raise CheckpointError("size/k inconsistency")
     return {"entries": entries, "k": k, "active_seconds": float(active),
             "block_terms": block_terms}
 

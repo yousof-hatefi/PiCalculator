@@ -59,16 +59,21 @@ def merge(x, y, need_p=True):
 
 # ----------------------------------------------------------------- block planning
 def plan_block_size(terms, max_block_terms=DEFAULT_MAX_BLOCK_TERMS):
-    """Choose a block size for ``terms`` total terms so that the number of blocks is a
-    power of two and all blocks have (nearly) identical length.
+    """Choose a block size (1..max_block_terms) for ``terms`` total terms.
 
-    Equal-sized blocks let the stack reduction in the engine mirror a balanced binary
-    splitting tree, which is measurably faster than fixed 16384-term blocks (which
-    leave an unbalanced remainder) while keeping every block short enough for prompt
-    PAUSE/STOP handling.
+    The block size is ceil(terms / 2^ceil(log2(ceil(terms / max_block_terms)))).
+    Starting from the next power-of-two block count keeps the blocks equal-sized
+    (lengths differ by at most one) and close to the cap.  The actual block count
+    is at most that power of two but is NOT guaranteed to be a power of two itself
+    (e.g. a 5-billion-digit target plans 32767 blocks), so the stack reduction is
+    only approximately balanced.  Uniform short blocks still bound PAUSE/STOP
+    latency to one block and avoid a tiny unbalanced remainder block.
     """
+    if (isinstance(max_block_terms, bool) or not isinstance(max_block_terms, int)
+            or not (1 <= max_block_terms <= DEFAULT_MAX_BLOCK_TERMS)):
+        raise ValueError(
+            f"max_block_terms must be an integer in 1..{DEFAULT_MAX_BLOCK_TERMS}")
     terms = int(terms)
-    max_block_terms = max(1, int(max_block_terms))
     if terms <= 0:
         return max_block_terms
     nblocks = (terms + max_block_terms - 1) // max_block_terms

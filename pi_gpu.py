@@ -45,6 +45,7 @@ RECIP_GUARD_BITS = 32
 GPU_MIN_BYTES = 512 * 1024     # balanced operands below this use gmpy2 (CPU)
 UNBALANCED_MIN = 128 * 1024    # smaller factor -> gmpy2 handles the product
 DEFAULT_LEAF_TERMS = 4096      # Chudnovsky terms per CPU leaf block
+MAX_TARGET = 10**12 - 1        # same digit limit as app_controller.MAX_TARGET
 FFT_COEFF_LIMIT = 1 << 45      # exactness bound for float64 convolution coefficients
 DEFAULT_MAX_FFT_LOG2 = 26      # 2^26-point FFT (~2 GB peak per convolution)
 MAX_FFT_LOG2_HARD = 26         # larger FFTs become pathologically slow on 8 GB cards
@@ -56,18 +57,26 @@ _max_fft_log2 = None
 
 
 def _load_cupy():
+    """Import CuPy and create the CUDA context on first success.
+
+    Import/driver errors are recorded in ``_import_error`` but not cached as a
+    permanent failure: a transient condition (driver still starting, CUDA context
+    not ready yet) must be retryable on the next call.
+    """
     global _cp, _import_error
-    if _cp is not None or _import_error is not None:
+    if _cp is not None:
         return _cp
     with _lock:
-        if _cp is None and _import_error is None:
+        if _cp is None:
             try:
                 import cupy as cp  # noqa: PLC0415
                 cp.cuda.runtime.getDeviceCount()
                 cp.zeros(1)                     # force context creation early
-                _cp = cp
             except Exception as exc:            # noqa: BLE001
                 _import_error = exc
+                return None
+            _cp = cp
+            _import_error = None
     return _cp
 
 
@@ -111,31 +120,35 @@ def _physical_free_bytes():
 
 
 def _max_fft():
-    """Largest allowed power-of-two FFT length (free-VRAM aware)."""
+    """Largest allowed power-of-two FFT length (free-VRAM aware).
+
+    A valid ``PI_GPU_MAX_FFT_LOG2`` override is re-read on every call instead of
+    being cached, so changing it between runs takes effect immediately.  The
+    free-VRAM based value is computed once lazily and cached.
+    """
     global _max_fft_log2
+    env = (os.environ.get("PI_GPU_MAX_FFT_LOG2") or "").strip()
+    if env.isdigit():
+        return max(18, min(MAX_FFT_LOG2_HARD, int(env)))
     if _max_fft_log2 is None:
         cp = _cp
         log2 = DEFAULT_MAX_FFT_LOG2
-        env = os.environ.get("PI_GPU_MAX_FFT_LOG2")
-        if env and env.isdigit():
-            log2 = max(18, min(MAX_FFT_LOG2_HARD, int(env)))
+        free = _physical_free_bytes()
+        if free is None:
+            try:
+                free, _total = cp.cuda.Device(0).mem_info
+                free = int(free * 0.55)       # WDDM may also expose shared RAM
+            except Exception:                 # noqa: BLE001
+                free = 2 * 1024 ** 3
+        # A direct FFT convolution peaks around 20 bytes per FFT point plus
+        # ~100 MB overhead; leave the rest of the card to other processes.
+        budget = int(0.70 * free) - 100 * 1024 * 1024
+        for cand in range(MAX_FFT_LOG2_HARD, 17, -1):
+            if 20 * (1 << cand) <= budget:
+                log2 = cand
+                break
         else:
-            free = _physical_free_bytes()
-            if free is None:
-                try:
-                    free, _total = cp.cuda.Device(0).mem_info
-                    free = int(free * 0.55)       # WDDM may also expose shared RAM
-                except Exception:                 # noqa: BLE001
-                    free = 2 * 1024 ** 3
-            # A direct FFT convolution peaks around 20 bytes per FFT point plus
-            # ~100 MB overhead; leave the rest of the card to other processes.
-            budget = int(0.70 * free) - 100 * 1024 * 1024
-            for cand in range(MAX_FFT_LOG2_HARD, 17, -1):
-                if 20 * (1 << cand) <= budget:
-                    log2 = cand
-                    break
-            else:
-                log2 = 18
+            log2 = 18
         _max_fft_log2 = log2
     return _max_fft_log2
 
@@ -363,6 +376,8 @@ def _gpu_mul(a, b):
 
 def bmul(a, b):
     """Multiply two non-negative bigints (mpz/int or uint8 CUDA array)."""
+    if (_is_cpu(a) and a < 0) or (_is_cpu(b) and b < 0):
+        raise ValueError("bmul expects non-negative operands")
     sa, sb = _bytes_len(a), _bytes_len(b)
     if sa == 0 or sb == 0:
         return gmpy2.mpz(0)
@@ -375,6 +390,8 @@ def bmul_small(a, k):
     k = int(k)
     if k < 0:
         raise ValueError("bmul_small expects a non-negative factor")
+    if _is_cpu(a) and a < 0:
+        raise ValueError("bmul_small expects a non-negative operand")
     if k == 0 or _bytes_len(a) == 0:
         return gmpy2.mpz(0)
     if _is_cpu(a) or k.bit_length() > 30:
@@ -502,6 +519,15 @@ def bpow_small(base, exp):
 
 
 # --------------------------------------------------------------------------- binary splitting
+def _validate_positive_int(name, value, high=None):
+    """Strict positive-int validation (bools and floats are rejected)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    if high is not None and value > high:
+        raise ValueError(f"{name} must be <= {high}")
+    return value
+
+
 def _leaf_block(a, b):
     import pi_math  # noqa: PLC0415
     return pi_math.bs(a, b)
@@ -515,8 +541,14 @@ def _binary_split(terms, leaf_terms=DEFAULT_LEAF_TERMS, progress=None, cancel=No
     """Balanced binary splitting of terms [0, terms); returns (Q, T).
 
     Leaf blocks are evaluated on the CPU with gmpy2; upper merges use GPU bigints
-    once operands grow past GPU_MIN_BYTES.
+    once operands grow past GPU_MIN_BYTES.  An odd leaf size is rounded up to an
+    even one so every leaf starts at an even term index: each leaf's T is then the
+    partial sum of an alternating decreasing series starting with a positive term
+    and stays non-negative, which the unsigned GPU bigint representation requires.
     """
+    _validate_positive_int("terms", terms)
+    _validate_positive_int("leaf_terms", leaf_terms)
+    leaf_terms += leaf_terms & 1              # even leaf size -> even leaf starts
     ranges = [(i, min(i + leaf_terms, terms)) for i in range(0, terms, leaf_terms)]
     n = len(ranges)
     if progress:
@@ -662,9 +694,15 @@ def decimal_digits(x):
     return big_to_decimal(x)
 
 
-def estimate_resources(target):
-    """Rough peak resource estimates (GiB) for a GPU run of `target` decimals."""
+def estimate_resources(target, existing_bytes=0):
+    """Rough peak resource estimates (GiB) for a GPU run of `target` decimals.
+
+    ``existing_bytes`` accounts for an output (and its metadata) already present at
+    the destination: an atomic overwrite keeps the old files until the new ones are
+    ready, so both generations coexist at peak disk usage.
+    """
     t = max(0, int(target or 0))
+    old = max(0, int(existing_bytes or 0))
     return {
         # Calibrated on the benchmark worker: CPU leaves, merge temporaries and
         # the single-process gmpy2 decimal conversion dominate (RSS ~0.86 GB at
@@ -674,8 +712,9 @@ def estimate_resources(target):
         # products fall back to chunked overlap-add.  Observed peaks under
         # concurrent GPU load reached ~1.0 GB (10M), ~4.5 GB (50M), ~5.0 GB (100M).
         "vram_gb": 0.5 + min(4.5, t * 4.5e-8),
-        # only the final output file and its metadata (no checkpoint in GPU mode)
-        "disk_gb": t * 1.2 / 2**30 + 2.0 / 2**10,
+        # only the final output file and its metadata (no checkpoint in GPU mode),
+        # plus any existing destination files that stay intact until commit
+        "disk_gb": t * 1.2 / 2**30 + 2.0 / 2**10 + old / 2**30,
     }
 
 
@@ -684,13 +723,14 @@ def compute_pi_digits(digits, progress=None, cancel=None, leaf_terms=DEFAULT_LEA
     """Compute floor(pi * 10**digits) and return its decimal string (digits+1 chars).
 
     ``progress(stage, fraction)`` is called at coarse checkpoints; ``cancel()`` is
-    polled between steps and raises Cancelled when it returns True.
+    polled between steps and raises Cancelled when it returns True.  Arguments are
+    validated before CUDA/CuPy is imported or touched.
     """
+    _validate_positive_int("digits", digits, MAX_TARGET)
+    _validate_positive_int("leaf_terms", leaf_terms)
     cp = _load_cupy()
     if cp is None:
         raise RuntimeError(f"CUDA/CuPy is unavailable: {_import_error}")
-    if digits < 1:
-        raise ValueError("digits must be >= 1")
     import pi_math  # noqa: PLC0415
     terms = pi_math.terms_needed(digits)
 
@@ -830,10 +870,19 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers=1, save_only=False, met
         if target is None:
             emit(("error", "حالت نامحدود در بک‌اند GPU پشتیبانی نمی‌شود؛ تعداد ارقام را مشخص کنید."))
             return
-        try:
-            target = int(target)
-        except (TypeError, ValueError):
-            emit(("error", "تعداد ارقام نامعتبر است."))
+        if isinstance(target, bool) or not isinstance(target, int):
+            emit(("error", "تعداد ارقام نامعتبر است؛ یک عدد صحیح مثبت وارد کنید."))
+            return
+        if target < 1:
+            emit(("error", "تعداد ارقام باید حداقل ۱ باشد."))
+            return
+        if target > MAX_TARGET:
+            emit(("error", "تعداد ارقام از حداکثر پشتیبانی‌شده (۹۹۹٬۹۹۹٬۹۹۹٬۹۹۹) بیشتر است."))
+            return
+        if block_terms is None:
+            block_terms = 0
+        if isinstance(block_terms, bool) or not isinstance(block_terms, int) or block_terms < 0:
+            emit(("error", "تعداد ترم هر برگ محاسبه (block_terms) نامعتبر است."))
             return
         ok, info = availability()
         if not ok:
@@ -900,7 +949,11 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers=1, save_only=False, met
         emit(("progress", 0, t_write - t0, "running", 0.99))
         out_meta = dict(meta, terms=pi_math.terms_needed(target), certified=True,
                         backend="gpu", gpu=info.get("name"))
-        pi_io.write_pi_output(out_path, text, out_meta)
+        try:
+            pi_io.write_pi_output(out_path, text, out_meta, cancel=cancelled)
+        except pi_io.OutputCancelled:
+            emit(("stopped", 0))
+            return
         del text
         t_end = time.perf_counter()
         emit(("done", out_path, target, t_end - t0,
@@ -921,6 +974,11 @@ def _cli(argv=None):
     ap.add_argument("--leaf-terms", type=int, default=DEFAULT_LEAF_TERMS)
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+    try:
+        _validate_positive_int("digits", args.digits, MAX_TARGET)
+        _validate_positive_int("leaf_terms", args.leaf_terms)
+    except ValueError as exc:
+        ap.error(str(exc))
     t0 = time.monotonic()
     last = [None]
 
@@ -942,7 +1000,7 @@ def _cli(argv=None):
             "certified": True, "backend": "gpu",
             "algorithm": "Chudnovsky + GPU FFT bigints (CuPy/CUDA)"})
     print(f"pi to {args.digits} digits computed on GPU in {dt:.2f}s: "
-          f"{text[:2]}.{text[2:12]}...", flush=True)
+          f"{text[:1]}.{text[1:11]}...", flush=True)
     return 0
 
 

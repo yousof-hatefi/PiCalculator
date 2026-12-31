@@ -896,6 +896,123 @@ def test_tick_updates_resources_and_sparkline(qapp, win):
 
 
 # ============================================================ services / entry point
+def test_start_preflight_counts_existing_output_size(win, tmp_path, monkeypatch):
+    import pi_app
+    out = str(tmp_path / "overwrite.txt")
+    open(out, "wb").write(b"x" * 1234)
+    open(out + ".meta.json", "wb").write(b"{}")
+    captured = {}
+
+    def fake_preflight(target, mem_gb=0.0, **kw):
+        captured.update(kw)
+        return [("error", "توقف تست")]
+
+    monkeypatch.setattr(pi_app.ac, "preflight_run", fake_preflight)
+    monkeypatch.setattr(win, "_show_error", lambda *a, **k: None)
+    win.edit_target.setText("5000")
+    win.edit_mem.setText("0")
+    win.edit_out.setText(out)
+    win._start()
+    assert captured["existing_output_bytes"] == 1234 + 2
+    assert win._proc is None and win.controller.state == "idle"
+
+
+def test_spawn_worker_closes_queues_when_start_fails(win, tmp_path, monkeypatch):
+    import pi_app
+    closed = []
+
+    class FakeQueue:
+        def close(self):
+            closed.append(True)
+
+    class BoomProcess:
+        def __init__(self, *a, **kw):
+            pass
+        def start(self):
+            raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr(pi_app, "APP_DIR", str(tmp_path))
+    monkeypatch.setattr(pi_app.mp, "Queue", lambda: FakeQueue())
+    monkeypatch.setattr(pi_app.mp, "Process", BoomProcess)
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        win._spawn_worker(1000, str(tmp_path / "o.txt"), 1, False, 0.0)
+    assert len(closed) == 2
+    assert win._cmd_q is None and win._evt_q is None and win._proc is None
+
+
+def test_close_during_save_only_sends_stop_command(win, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    class FakeProc:
+        pid = 0
+        def is_alive(self):
+            return True
+
+    class FakeEvent:
+        def __init__(self):
+            self.ignored = self.accepted = False
+        def ignore(self):
+            self.ignored = True
+        def accept(self):
+            self.accepted = True
+
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: QMessageBox.StandardButton.Yes)
+    win.controller.begin_save_only(1000)
+    win._save_only_run = True
+    win._proc = FakeProc()
+    win._cmd_q = queue.Queue()
+    ev = FakeEvent()
+    win.closeEvent(ev)
+    assert ev.ignored and not ev.accepted and win._closing is True
+    assert win._cmd_q.get_nowait() == ("stop",)
+    # reset closing flags so the window fixture can tear down normally
+    win._closing = False
+    win._closing_done = False
+    win._allow_close = False
+    win._proc = None
+    win._cmd_q = None
+
+
+def test_force_close_kills_tree_and_removes_temp_files(win, tmp_path, monkeypatch):
+    import pi_app
+    out = str(tmp_path / "forced.txt")
+    state = {"parent_killed": False, "child_killed": False}
+
+    class FakeChild:
+        pid = 424242
+        def kill(self):
+            state["child_killed"] = True
+
+    class FakeParent:
+        pid = 424241
+        def children(self, recursive=False):
+            return [FakeChild()]
+        def kill(self):
+            state["parent_killed"] = True
+
+    class FakeProc:
+        pid = 424241
+        def is_alive(self):
+            return not state["parent_killed"]
+        def kill(self):
+            state["parent_killed"] = True
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(pi_app.psutil, "Process", lambda pid: FakeParent())
+    win._proc = FakeProc()
+    win._active_out_path = out
+    win.controller.begin_save_only(1000)
+    for p in (f"{out}.tmp-424241", f"{out}.meta.json.tmp-424241",
+              f"{out}.tmp-424242", f"{out}.meta.json.tmp-424242"):
+        open(p, "w").write("x")
+    win._force_close()
+    assert state["parent_killed"] and state["child_killed"]
+    assert os.listdir(tmp_path) == []
+    assert win._proc is None
+
+
 def test_hardware_service_emits_detected_off_thread(qapp, monkeypatch):
     import ui_services
     got = []

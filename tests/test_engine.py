@@ -2,12 +2,17 @@
 corrupt checkpoints, memory limit, partial SAVE, exactness against the reference file."""
 import multiprocessing as mp
 import os
+import subprocess
+import sys
+import threading
 import time
 
+import psutil
 import pytest
 
 import pi_checkpoint as ck
 import pi_engine
+import pi_math
 from conftest import REF_PATH
 
 with open(REF_PATH, encoding="ascii") as _f:
@@ -279,3 +284,170 @@ def test_stop_while_paused_saves_checkpoint(d):
     r.cmd.put(("stop",))
     m = r.wait_for({"stopped"}); r.finish()
     assert ck.load(ckp, n)[0] is not None
+
+
+# ------------------------------------------------------------ worker lifecycle / planning
+@pytest.mark.parametrize("requested,expected", [(100, 89), (200, 178), (16384, 710)])
+def test_fresh_worker_plans_blocks_with_requested_block_terms(d, requested, expected):
+    """The block_terms argument must size the initial plan (not only resumed checkpoints)."""
+    n = 10_000
+    out = os.path.join(d, f"blk{requested}.txt")
+    r = Run(n, ck.path_for(d, f"blk{requested}"), out, block=requested)
+    m = r.wait_for({"init"})
+    assert m[1]["block_size"] == expected, m
+    m = r.wait_for({"done", "error"})
+    r.finish()
+    assert m[0] == "done", m
+    assert read(out) == REF[:n + 2]
+
+
+@pytest.mark.parametrize("bad", [0, -5, 16385, True, "100"])
+def test_worker_rejects_invalid_block_terms(d, bad):
+    out = os.path.join(d, "badblock.txt")
+    cmd, evt = mp.Queue(), mp.Queue()
+    p = mp.Process(target=pi_engine.worker, args=(
+        1000, ck.path_for(d, 1000), out, cmd, evt, 1, False, {}, None, bad))
+    p.start()
+    p.join(30)
+    assert not p.is_alive()
+    events = []
+    while True:
+        try:
+            events.append(evt.get_nowait())
+        except Exception:
+            break
+    assert events and events[-1][0] == "error", events[-3:]
+    assert not os.path.exists(out)
+
+
+@pytest.mark.parametrize("bad", [0, -2, 16385, True, "100", 12.5])
+def test_plan_block_size_rejects_non_positive_or_non_integer_max(bad):
+    with pytest.raises((TypeError, ValueError)):
+        pi_math.plan_block_size(1000, bad)
+
+
+_ORPHAN_LAUNCHER = r"""
+import multiprocessing as mp
+import sys
+import time
+import pi_engine
+
+ckpt, out, block = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ctx = mp.get_context("spawn")
+cmd_q, evt_q = ctx.Queue(), ctx.Queue()
+p = ctx.Process(target=pi_engine.worker,
+                args=(None, ckpt, out, cmd_q, evt_q, 1, False, {}, None, block))
+p.start()
+print("PID", p.pid, flush=True)
+while True:
+    m = evt_q.get()
+    if m[0] == "progress" and m[1] > 0:
+        print("PROGRESS", flush=True)
+        break
+time.sleep(3600)
+"""
+
+
+def _kill_tree(pid):
+    try:
+        p = psutil.Process(pid)
+        for c in p.children(recursive=True):
+            try:
+                c.kill()
+            except psutil.Error:
+                pass
+        p.kill()
+    except psutil.Error:
+        pass
+
+
+def test_sync_worker_exits_when_parent_dies_without_orphan(d):
+    """A single-worker unlimited run must notice a dead parent and persist its checkpoint."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ckpt, out = ck.path_for(d, None), os.path.join(d, "orphan.txt")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    launcher = subprocess.Popen(
+        [sys.executable, "-B", "-c", _ORPHAN_LAUNCHER, ckpt, out, "64"],
+        cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    watchdog = threading.Timer(30.0, launcher.kill)
+    watchdog.start()
+    worker_pid = None
+    try:
+        line = launcher.stdout.readline()
+        assert line.startswith("PID "), (line, launcher.stderr.read())
+        worker_pid = int(line.split()[1])
+        line = launcher.stdout.readline()
+        assert line.strip() == "PROGRESS", (line, worker_pid, launcher.stderr.read())
+        assert psutil.pid_exists(worker_pid)
+        launcher.kill()
+        launcher.wait(10)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                psutil.Process(worker_pid)
+            except psutil.NoSuchProcess:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("CPU worker stayed alive after its parent was killed (orphan)")
+    finally:
+        watchdog.cancel()
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(5)
+        if worker_pid:
+            _kill_tree(worker_pid)
+    st, _ = ck.load(ckpt, None)
+    assert st is not None and st["k"] > 0
+
+
+def test_save_only_worker_polls_stop_and_leaves_no_output(d):
+    """Save-only extraction must honour STOP instead of ignoring the command queue."""
+    n = 2000
+    ckpt = ck.path_for(d, n)
+    k = pi_math.terms_needed(n)
+    P, Q, T = pi_math.bs(0, k)
+    ck.save(ckpt, n, [(0, k, P, Q, T)], 1.0, 40)
+    out = os.path.join(d, "save_stopped.txt")
+    r = Run(n, ckpt, out, save_only=True)
+    r.cmd.put(("stop",))
+    m = r.wait_for({"saved", "stopped", "error"})
+    r.finish()
+    assert m[0] == "stopped", m
+    assert not os.path.exists(out) and not os.path.exists(out + ".meta.json")
+    assert not [f for f in os.listdir(d) if ".tmp-" in f]
+
+
+def test_pause_terminates_pool_and_paused_worker_is_idle(d):
+    """With workers > 1, PAUSE must stop prefetched pool work and free pool processes."""
+    n = 1_000_000
+    ckp, out = ck.path_for(d, n), os.path.join(d, "pool_pause.txt")
+    r = Run(n, ckp, out, workers=2, block=512)
+    try:
+        m = r.wait_for({"init"})
+        assert m[1]["workers"] == 2
+        wp = psutil.Process(r.p.pid)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not wp.children(recursive=True):
+            time.sleep(0.01)
+        assert wp.children(recursive=True), "pool never started"
+        r.cmd.put(("pause",))
+        while True:
+            m = r.wait_for({"progress"})
+            if m[3] == "paused":
+                break
+        assert wp.children(recursive=True) == [], "pool processes still alive while paused"
+        cpu0 = wp.cpu_times()
+        time.sleep(0.7)
+        assert wp.children(recursive=True) == [], "pool restarted while paused"
+        cpu1 = wp.cpu_times()
+        assert (cpu1.user + cpu1.system) - (cpu0.user + cpu0.system) < 0.2
+        r.cmd.put(("resume",))
+        m = r.wait_for({"done", "error"}, timeout=180)
+        r.finish()
+        assert m[0] == "done", m
+        assert read(out) == REF[:n + 2]
+    finally:
+        if r.p.is_alive():
+            _kill_tree(r.p.pid)
+            r.p.join(5)

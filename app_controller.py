@@ -52,12 +52,17 @@ def parse_digits(text):
     Raises ValueError with a user-presentable (Persian) message on invalid input.
     """
     s = normalize_digits(text)
-    if not s or not s.isdigit():
+    # isdecimal() accepts every Unicode decimal digit int() can parse (e.g. fullwidth
+    # or Devanagari) but rejects superscripts/circled digits that isdigit() lets through.
+    if not s or not s.isdecimal():
         raise ValueError("تعداد ارقام باید یک عدد صحیح مثبت باشد.")
     s = s.lstrip("0") or "0"            # leading zeros do not make the value too large
     if len(s) > 13:
         raise ValueError("تعداد ارقام بیش از حد بزرگ است.")
-    value = int(s)
+    try:
+        value = int(s)
+    except ValueError as exc:                   # defensive: no int()-able decimals remain
+        raise ValueError("تعداد ارقام باید یک عدد صحیح مثبت باشد.") from exc
     if value < 1:
         raise ValueError("تعداد ارقام باید حداقل ۱ باشد.")
     if value > MAX_TARGET:
@@ -116,23 +121,26 @@ def fmt_eta(sec):
 
 
 def preflight_run(target, mem_gb=0.0, available_ram_gb=None, total_ram_gb=None,
-                  free_disk_gb=None, backend="cpu", vram_total_gb=None):
+                  free_disk_gb=None, backend="cpu", vram_total_gb=None,
+                  existing_output_bytes=None):
     """Return a list of (level, message) preflight findings for a run.
 
     level is 'error' (do not start) or 'warn' (ask the user to confirm).
     Estimates come from pi_engine (CPU) or pi_gpu (GPU) so the UI and engines
-    share one cost model.
+    share one cost model.  ``existing_output_bytes`` is the size of output files
+    already at the destination, kept intact until the atomic commit.
     """
     issues = []
     if target is None:
         return issues
     is_gpu = backend == "gpu"
+    old = 0 if existing_output_bytes is None else max(0, int(existing_output_bytes))
     if is_gpu:
         import pi_gpu
-        est = pi_gpu.estimate_resources(target)
+        est = pi_gpu.estimate_resources(target, existing_bytes=old)
     else:
         import pi_engine
-        est = pi_engine.estimate_resources(target)
+        est = pi_engine.estimate_resources(target, existing_bytes=old)
     if not est:
         return issues
     ram, disk = est["ram_gb"], est["disk_gb"]

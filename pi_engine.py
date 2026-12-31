@@ -3,10 +3,11 @@
 Chudnovsky series + balanced binary splitting over blocks.
 
 Design
-  * Fixed target -> equal-sized blocks with a power-of-two block count (see
-    pi_math.plan_block_size).  This matches a balanced binary splitting tree and is
-    measurably faster than fixed 16384-term blocks, while keeping PAUSE/STOP latency
-    bounded by one block.  Unlimited runs use fixed-size blocks.
+  * Fixed target -> equal-sized blocks (block size from pi_math.plan_block_size,
+    capped by the requested block_terms).  Starting from a power-of-two block
+    count keeps blocks short and nearly uniform, though the actual block count
+    need not itself be a power of two (see pi_math.plan_block_size).  Unlimited
+    runs use fixed-size blocks of the requested block_terms.
   * Finished blocks are merged on a stack like a binary counter (balanced reduction).
   * Checkpoints: versioned + SHA-256 + fsync + two generations, one file per target.
     While PAUSED the checkpoint is written once, not in a loop.
@@ -37,6 +38,7 @@ import time
 # clock can include their import cost (startup overhead is otherwise excluded).
 BLOCK_TERMS = 16384
 CKPT_INTERVAL = 60.0
+_SAVE_CANCELLED = object()           # internal sentinel: save aborted, not an error
 # Empirical final-phase duration (sqrt + division + decimal conversion + write) per
 # output digit.  Measured ~55 s for 100M digits; the ETA uses this independently of
 # the (parallel) compute phase.
@@ -63,22 +65,27 @@ def estimate_checkpoint_bytes(target):
     return int(max(1, int(target)) * EST_CKPT_BYTES_PER_DIGIT)
 
 
-def estimate_disk_bytes(target):
-    """Estimated free space needed: final output + up to three checkpoint generations."""
+def estimate_disk_bytes(target, existing_bytes=0):
+    """Estimated free space needed: final output + up to three checkpoint generations.
+
+    ``existing_bytes`` adds an output (and its metadata) that already exists at the
+    destination and stays intact until the new file is atomically committed.
+    """
     if target is None:
         return None
     t = max(1, int(target))
     ckpt = estimate_checkpoint_bytes(t)
-    return int(t * EST_OUTPUT_BYTES_PER_DIGIT + 3 * ckpt + 4 * 2**20)
+    old = max(0, int(existing_bytes or 0))
+    return int(t * EST_OUTPUT_BYTES_PER_DIGIT + 3 * ckpt + 4 * 2**20) + old
 
 
-def estimate_resources(target):
+def estimate_resources(target, existing_bytes=0):
     """Return estimated RAM/disk/checkpoint sizes in GiB (or None for unlimited)."""
     if target is None:
         return None
     return {
         "ram_gb": estimate_ram_bytes(target) / 2**30,
-        "disk_gb": estimate_disk_bytes(target) / 2**30,
+        "disk_gb": estimate_disk_bytes(target, existing_bytes) / 2**30,
         "checkpoint_gb": estimate_checkpoint_bytes(target) / 2**30,
     }
 
@@ -297,6 +304,13 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
     terminate = False
     clock = ActiveClock()
     try:
+        # Validate the caller's block size before loading anything or spawning
+        # workers; a bad argument is a terminal error, never a silent fallback.
+        if (isinstance(block_terms, bool) or not isinstance(block_terms, int)
+                or not (1 <= block_terms <= BLOCK_TERMS)):
+            evt_q.put(("error", "تعداد ترم هر بلوک (block_terms) نامعتبر است؛ "
+                                "باید عدد صحیح بین ۱ تا ۱۶۳۸۴ باشد."))
+            return
         ckpt_mod, io_mod, pm = _ckpt_mod(), _io_mod(), _math_mod()
         st, notes = ckpt_mod.load(ckpt, target, legacy_path=legacy_ckpt)
         for n in notes:
@@ -313,17 +327,51 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
         saved_k = k if st else -1            # k of the last checkpoint on disk
         canonical = bool(st and st.get("source") == ckpt and st["k"] == k)
         stored_bs = st.get("block_terms") if st else None
-        if isinstance(stored_bs, int) and 0 < stored_bs <= 1_000_000:
+        if (isinstance(stored_bs, bool) or not isinstance(stored_bs, int)
+                or not (1 <= stored_bs <= BLOCK_TERMS)):
+            stored_bs = None
+        if stored_bs is not None:
             block_size = stored_bs          # keep the plan of an existing checkpoint
         elif target is None:
-            block_size = BLOCK_TERMS
+            block_size = block_terms
         else:
-            block_size = pm.plan_block_size(need, BLOCK_TERMS)
+            block_size = pm.plan_block_size(need, block_terms)
 
-        def do_save(path):
-            """Write the certified prefix available so far. Returns None on success or
-            a user-presentable error message (never emits a fatal "error" itself, so a
-            live save can fail without killing the running computation)."""
+        inbox = []
+        paused = stop = False
+
+        def pull():
+            if cmd_q is None:
+                return
+            try:
+                while True:
+                    inbox.append(cmd_q.get_nowait())
+            except queue.Empty:
+                pass
+
+        def save_cancelled():
+            """Cancel a save on STOP, parent death or shutdown; polls the queue."""
+            nonlocal stop
+            pull()
+            for item in inbox:
+                if item and item[0] == "stop":
+                    stop = True
+            if not _parent_alive():
+                stop = True
+            if stop:
+                inbox.clear()
+                return True
+            return False
+
+        def do_save(path, cancel=None):
+            """Write the certified prefix available so far. Returns None on success,
+            _SAVE_CANCELLED when cancelled/aborted, or a user-presentable error message
+            (never emits a fatal "error" itself, so a live save can fail without
+            killing the running computation)."""
+            if not _parent_alive():
+                return _SAVE_CANCELLED
+            if cancel is not None and cancel():
+                return _SAVE_CANCELLED
             if not entries:
                 return "هیچ داده‌ی ذخیره‌شده‌ای برای این هدف پیدا نشد."
             n = pm.safe_digits(k) if target is None else min(target, pm.safe_digits(k))
@@ -333,10 +381,17 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
                 Q, T = _fold(entries)
                 holder = [Q, T]
                 del Q, T
+                if cancel is not None and cancel():
+                    return _SAVE_CANCELLED
                 digits = pm.pi_digits_owned(holder, n, k)
                 del holder
-                io_mod.write_pi_output(path, digits, dict(meta, terms=k, certified=True))
+                if cancel is not None and cancel():
+                    return _SAVE_CANCELLED
+                io_mod.write_pi_output(path, digits, dict(meta, terms=k, certified=True),
+                                       cancel=cancel)
                 del digits
+            except io_mod.OutputCancelled:
+                return _SAVE_CANCELLED
             except Exception as e:  # noqa: BLE001 - report instead of aborting the run
                 return f"ذخیره‌ی خروجی میانی ناموفق بود: {e}"
             evt_q.put(("saved", path, n))
@@ -355,8 +410,13 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
             return True
 
         if save_only:
-            err = do_save(out_path)
-            if err:
+            # A save-only extraction is still cancellable: honour a STOP already
+            # queued before the run, poll while folding/extracting, and let the
+            # output writer abort atomically before commit.
+            err = do_save(out_path, cancel=save_cancelled)
+            if err is _SAVE_CANCELLED:
+                evt_q.put(("stopped", pm.safe_digits(k)))
+            elif err:
                 evt_q.put(("error", err))
             return
 
@@ -376,17 +436,8 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
         next_a = k
         final_seconds = FINAL_SECONDS_PER_DIGIT * target if target else 0.0
         eta = EtaEstimator(need, final_seconds=final_seconds)
-        inbox = []
-        paused = stop = False
         last_ck = time.monotonic()
         ck_interval = CKPT_INTERVAL
-
-        def pull():
-            try:
-                while True:
-                    inbox.append(cmd_q.get_nowait())
-            except queue.Empty:
-                pass
 
         def emit(state="running"):
             digits = min(pm.safe_digits(k), target) if target else pm.safe_digits(k)
@@ -408,9 +459,14 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
                 elif op == "stop":
                     stop = True
                 elif op == "save":
-                    err = do_save(arg[0])
+                    err = do_save(arg[0], cancel=save_cancelled)
+                    if err is _SAVE_CANCELLED:
+                        stop = True
+                        break
                     if err:
                         evt_q.put(("warning", err))
+            if not stop and not _parent_alive():
+                stop = True
             if stop:
                 clock.stop()
                 checkpoint()
@@ -419,6 +475,15 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
                 return
             if paused:
                 clock.stop()
+                if pool is not None:
+                    # Free all pool processes while paused; prefetched blocks that were
+                    # not committed yet are discarded and recomputed after RESUME.
+                    if pending:
+                        next_a = pending[0][0]
+                        pending.clear()
+                    pool.terminate()
+                    pool.join()
+                    pool = None
                 checkpoint()                 # once, not in a loop
                 evt_q.put(("progress", pm.safe_digits(k), clock.now(), "paused"))
                 while paused and not stop:   # block: no CPU, no disk traffic
@@ -434,7 +499,10 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
                         elif op == "stop":
                             stop = True
                         elif op == "save":
-                            err = do_save(arg[0])
+                            err = do_save(arg[0], cancel=save_cancelled)
+                            if err is _SAVE_CANCELLED:
+                                stop = True
+                                break
                             if err:
                                 evt_q.put(("warning", err))
                 if not stop:
@@ -561,6 +629,11 @@ def worker(target, ckpt, out_path, cmd_q, evt_q, workers, save_only, meta,
                                           "در این مرحله انجام نشد."))
             if not _parent_alive():
                 _abort_final_process(final_proc, out_path)
+                terminate = True
+                try:
+                    evt_q.put(("stopped", pm.safe_digits(k)))
+                except Exception:               # noqa: BLE001 - parent already gone
+                    pass
                 return
             time.sleep(0.02)
         try:

@@ -8,12 +8,12 @@
 
 - **رابط کاربری مدرن:** داشبورد تیره و RTL با ویجت‌های سفارشی `QPainter` (حلقه‌ی پیشرفت، خط زمانی مراحل، نمودار سرعت، متریک‌ها و گزارش رویدادها).
 - **موتور CPU قابل‌اعتماد:** سری Chudnovsky + تقسیم دودویی متوازن، اجرا در پردازه‌ی جدا (رابط هرگز قفل نمی‌شود)، مرحله‌ی نهایی در پردازه‌ی فرزند.
-- **توقف موقت / ادامه و checkpoint:** ذخیره‌ی دوروزه (`.ckpt`/`.prev`) با هدر نسخه‌دار و SHA-256، بازیابی خودکار از فایل خراب (قرنطینه‌ی `*.corrupt-*`)، ادامه‌ی محاسبه حتی پس از بستن و اجرای مجدد.
-- **توقف و ذخیره:** توقف تمیز، نگه‌داشتن checkpoint و امکان **ذخیره‌ی خروجی میانی** از ارقام تأییدشده در هر زمان (حتی حین محاسبه یا در حالت توقف موقت).
+- **توقف موقت / ادامه و checkpoint:** ذخیره‌ی دوروزه (`.ckpt`/`.prev`) با هدر نسخه‌دار و SHA-256، بازیابی خودکار از فایل خراب (قرنطینه‌ی `*.corrupt-*`)، ادامه‌ی محاسبه حتی پس از بستن و اجرای مجدد. توقف موقت استخر workerها را می‌بندد و ادامه آن‌ها را از نخستین بلوک باقی‌مانده بازمی‌سازد؛ checkpoint با خواندن جریانی، طول هدر محدود، سقف `block_terms=16384`، مُهر زمانی دقیق و SHA-256 اعتبارسنجی می‌شود.
+- **توقف و ذخیره:** توقف تمیز، نگه‌داشتن checkpoint و امکان **ذخیره‌ی خروجی میانی** از ارقام تأییدشده در هر زمان (حتی حین محاسبه یا در حالت توقف موقت). ذخیره‌ی لغوشده یا ناموفق خروجی ناقص باقی نمی‌گذارد.
 - **حالت نامحدود:** محاسبه تا زدن دکمه‌ی توقف، با بلوک‌های ثابت ۱۶۳۸۴ ترمی.
-- **مدیریت منابع:** انتخاب تعداد worker (خودکار/دستی)، سقف مصرف RAM، بررسی پیش از اجرا (RAM کل/آزاد، فضای دیسک، VRAM در حالت GPU) و توقف تمیز با ذخیره‌ی checkpoint در صورت رد شدن سقف حافظه.
-- **بک‌اند اختیاری GPU:** ضرب‌های بزرگ با FFT (cuFFT)، جذر، تقسیم نیوتنی و ضرب نهایی روی کارت NVIDIA؛ بدون checkpoint/توقف موقت/حالت نامحدود (stateless) و فقط از سورس.
-- **خروجی ایمن:** نوشتن اتمی و تکه‌تکه، متادیتای `.meta.json` شامل تعداد ارقام، SHA-256، زمان‌ها، تعداد worker و مشخصات اجرا.
+- **مدیریت منابع:** انتخاب تعداد worker (خودکار/دستی)، سقف مصرف RAM، بررسی پیش از اجرا (RAM کل/آزاد، فضای دیسک با احتساب حجم خروجی و متادیتای موجود، VRAM در حالت GPU) و توقف تمیز با ذخیره‌ی checkpoint در صورت رد شدن سقف حافظه.
+- **بک‌اند اختیاری GPU:** ضرب‌های بزرگ با FFT (cuFFT)، جذر، تقسیم نیوتنی و ضرب نهایی روی کارت NVIDIA؛ بدون checkpoint/توقف موقت/حالت نامحدود (stateless) و فقط از سورس. هدف و `block_terms` پیش از بررسی دسترسی GPU اعتبارسنجی می‌شوند، توقف، نوشتن خروجی را نیز لغو می‌کند و تخمین دیسک حجم فایل‌های موجود را در نظر می‌گیرد.
+- **خروجی ایمن:** نوشتن اتمی، تکه‌تکه و تراکنشی (ابتدا متادیتا، سپس بدنه؛ بازگردانی در صورت خطا یا لغو)، متادیتای `.meta.json` شامل تعداد ارقام، SHA-256، زمان‌ها، تعداد worker و مشخصات اجرا، و پاک‌سازی فایل‌های موقت دقیقِ همان خروجی.
 - **خودآزمون:** `--smoke-test`، `--self-test [digits]` و `--self-test-gpu [digits]`.
 
 ## نصب و اجرا (ویندوز ۱۰/۱۱)
@@ -54,7 +54,8 @@ python pi_app.py --self-test-gpu 1000000
 نکات GPU:
 
 - حالت GPU **stateless** است: checkpoint، pause/resume، ذخیره‌ی خروجی میانی و حالت نامحدود ندارد. دکمه‌ی «توقف» پردازه را متوقف می‌کند و پیشرفت ذخیره نمی‌شود.
-- اندازه‌ی FFT بر اساس VRAM آزاد (`nvidia-smi`) و با سقف `2^26` انتخاب می‌شود؛ با متغیر محیطی `PI_GPU_MAX_FFT_LOG2` (۱۸ تا ۲۶) قابل محدودکردن است.
+- اندازه‌ی FFT بر اساس VRAM آزاد (`nvidia-smi`) و با سقف `2^26` انتخاب می‌شود؛ با متغیر محیطی `PI_GPU_MAX_FFT_LOG2` (۱۸ تا ۲۶) قابل محدودکردن است و این متغیر در هر فراخوانی دوباره خوانده می‌شود.
+- هدف حداکثر `999,999,999,999` رقم است؛ ورودی‌های غیرصحیح یا خارج از بازه پیش از بارگذاری CuPy و اجرای worker رد می‌شوند. توقف حین نوشتن، خروجی ناقص را پاک می‌کند.
 - اجرای هم‌زمان با برنامه‌های سنگین GPU (مثل سرورهای LLM) می‌تواند باعث paging و کندی شدید شود.
 - اگر CUDA/CuPy نصب نباشد، حالت GPU غیرفعال می‌ماند و حالت CPU بدون تغییر کار می‌کند.
 
@@ -66,7 +67,7 @@ python -m pytest -q
 python pi_app.py --self-test 5000
 ```
 
-- مجموع **۲۰۶ تست** (CPU، رابط offscreen، checkpoint، ریاضیات، GPU) — تست‌های GPU در صورت نبود CUDA/CuPy به‌صورت خودکار رد می‌شوند.
+- مجموع **۲۹۴ تست** (CPU، رابط offscreen، checkpoint، ریاضیات، GPU) — تست‌های GPU در صورت نبود CUDA/CuPy به‌صورت خودکار رد می‌شوند. این مجموعه شامل تست‌های بازگشتی ۱۵ باگ بازبینی نهایی است (چرخه‌ی عمر worker و والد، توقف/ادامه‌ی استخر، تراکنش خروجی و لغو، سخت‌گیری checkpoint، پیش‌بررسی دیسک، اعتبارسنجی GPU، پاک‌سازی probe و بستن پنجره حین ذخیره).
 - تست ریاضیات، خروجی ۱ میلیون رقمی را با فایل مرجع `reference/pi_1000000.txt` مقایسه می‌کند.
 - CI (GitHub Actions) روی `windows-latest` تست‌ها و خودآزمون CPU را اجرا می‌کند.
 
@@ -111,7 +112,7 @@ python pi_app.py --self-test 5000
 
 ## English summary
 
-**Pi Studio** is a dark, RTL PySide6 desktop app that computes π to millions of digits using the Chudnovsky series with certified digit extraction. The CPU backend (`gmpy2`, multi-process balanced binary splitting) supports crash-safe checkpoints, pause/resume, partial-output saving, unlimited mode and atomic output with SHA-256 metadata. An optional stateless CUDA/CuPy backend accelerates large multiplications with cuFFT and runs the final phases on the GPU; it is source-run only (the frozen CPU exe does not bundle CUDA). Run `python -m pytest -q` for the 206-test suite.
+**Pi Studio** is a dark, RTL PySide6 desktop app that computes π to millions of digits using the Chudnovsky series with certified digit extraction. The CPU backend (`gmpy2`, multi-process balanced binary splitting) supports crash-safe checkpoints, pause/resume, partial-output saving, unlimited mode and atomic output with SHA-256 metadata. An optional stateless CUDA/CuPy backend accelerates large multiplications with cuFFT and runs the final phases on the GPU; it is source-run only (the frozen CPU exe does not bundle CUDA). Run `python -m pytest -q` for the 294-test suite.
 
 ## مجوز
 

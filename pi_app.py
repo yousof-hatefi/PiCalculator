@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialo
 import app_controller as ac
 import pi_checkpoint
 import pi_engine
+import pi_io
 import ui_theme as T
 import ui_widgets as W
 from ui_services import (FROZEN_GPU_ERROR, GpuProbeService, HardwareService, empty_hw,
@@ -956,44 +957,72 @@ class PiStudioWindow(QMainWindow):
             self._log(f"ارسال فرمان به موتور ناموفق بود: {e}", "error")
             return False
 
+    def _close_queues(self):
+        for q in (self._cmd_q, self._evt_q):
+            if q is None:
+                continue
+            for name in ("cancel_join_thread", "close"):
+                fn = getattr(q, name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+        self._cmd_q = None
+        self._evt_q = None
+
     def _spawn_worker(self, target, out_path, workers, save_only, mem_gb, backend="cpu"):
         os.makedirs(APP_DIR, exist_ok=True)
-        self._cmd_q, self._evt_q = mp.Queue(), mp.Queue()
-        if backend == "gpu":
-            import pi_gpu
-            info = (self._backend_info or {}).get("info") or {}
-            gpu_name = (info.get("name") or (self._hw.get("gpu") or {}).get("name") or "")
-            meta = {
-                "target_digits": target,
-                "algorithm": "Chudnovsky + GPU FFT bigints (CuPy/CUDA)",
-                "cpu": self._hw.get("cpu") or "",
-                "gpu": gpu_name,
-                "workers": 1,
-                "backend": "gpu",
-                "app": "PiStudio 3.0",
-            }
-            proc = mp.Process(
-                target=pi_gpu.worker,
-                args=(target, None, out_path, self._cmd_q, self._evt_q, 1,
-                      bool(save_only), meta, None, 0, None),
-                name="pi-gpu-worker")
-        else:
-            meta = {
-                "target_digits": target,
-                "algorithm": "Chudnovsky + balanced binary splitting",
-                "cpu": self._hw.get("cpu") or "",
-                "workers": workers,
-                "backend": "cpu",
-                "app": "PiStudio 3.0",
-            }
-            mem = int(mem_gb * 2**30) if mem_gb and mem_gb > 0 else None
-            ckpt = pi_checkpoint.path_for(APP_DIR, target)
-            proc = mp.Process(
-                target=pi_engine.worker,
-                args=(target, ckpt, out_path, self._cmd_q, self._evt_q, workers,
-                      bool(save_only), meta, mem, pi_engine.BLOCK_TERMS, LEGACY_CKPT),
-                name="pi-worker")
-        proc.start()
+        cmd_q, evt_q = mp.Queue(), mp.Queue()
+        proc = None
+        try:
+            if backend == "gpu":
+                import pi_gpu
+                info = (self._backend_info or {}).get("info") or {}
+                gpu_name = (info.get("name") or (self._hw.get("gpu") or {}).get("name") or "")
+                meta = {
+                    "target_digits": target,
+                    "algorithm": "Chudnovsky + GPU FFT bigints (CuPy/CUDA)",
+                    "cpu": self._hw.get("cpu") or "",
+                    "gpu": gpu_name,
+                    "workers": 1,
+                    "backend": "gpu",
+                    "app": "PiStudio 3.0",
+                }
+                proc = mp.Process(
+                    target=pi_gpu.worker,
+                    args=(target, None, out_path, cmd_q, evt_q, 1,
+                          bool(save_only), meta, None, 0, None),
+                    name="pi-gpu-worker")
+            else:
+                meta = {
+                    "target_digits": target,
+                    "algorithm": "Chudnovsky + balanced binary splitting",
+                    "cpu": self._hw.get("cpu") or "",
+                    "workers": workers,
+                    "backend": "cpu",
+                    "app": "PiStudio 3.0",
+                }
+                mem = int(mem_gb * 2**30) if mem_gb and mem_gb > 0 else None
+                ckpt = pi_checkpoint.path_for(APP_DIR, target)
+                proc = mp.Process(
+                    target=pi_engine.worker,
+                    args=(target, ckpt, out_path, cmd_q, evt_q, workers,
+                          bool(save_only), meta, mem, pi_engine.BLOCK_TERMS, LEGACY_CKPT),
+                    name="pi-worker")
+            proc.start()
+        except BaseException:
+            for q in (cmd_q, evt_q):
+                for name in ("cancel_join_thread", "close"):
+                    fn = getattr(q, name, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+            self._proc = self._cmd_q = self._evt_q = None
+            raise
+        self._cmd_q, self._evt_q = cmd_q, evt_q
         self._proc = proc
         self._workers_requested = workers
         self._active_out_path = out_path
@@ -1079,6 +1108,13 @@ class PiStudioWindow(QMainWindow):
         out_dir = os.path.dirname(out_path)
         try:
             free_disk_gb = shutil.disk_usage(out_dir).free / 2**30
+            existing_output_bytes = 0
+            for p in (out_path, out_path + ".meta.json"):
+                try:
+                    if os.path.isfile(p):
+                        existing_output_bytes += os.path.getsize(p)
+                except OSError:
+                    pass
         except OSError as e:
             self._show_error("خطای دیسک", f"خواندن فضای آزاد دیسک ممکن نیست:\n{e}")
             return
@@ -1091,7 +1127,8 @@ class PiStudioWindow(QMainWindow):
         issues = ac.preflight_run(
             target, mem_gb, available_ram_gb=vm.available / 2**30,
             total_ram_gb=vm.total / 2**30, free_disk_gb=free_disk_gb,
-            backend=backend, vram_total_gb=vram_total_gb)
+            backend=backend, vram_total_gb=vram_total_gb,
+            existing_output_bytes=existing_output_bytes)
         errors = [m for lvl, m in issues if lvl == "error"]
         warns = [m for lvl, m in issues if lvl == "warn"]
         if errors:
@@ -1430,8 +1467,14 @@ class PiStudioWindow(QMainWindow):
         except Exception:
             pass
         self._proc = None
-        self._cmd_q = None
-        self._evt_q = None
+        self._close_queues()
+        # A crashed worker cannot remove its own staging files; clean leftovers for
+        # this exact output path (never touches another run's or completed output).
+        if self._active_out_path:
+            try:
+                pi_io.cleanup_temp_files(self._active_out_path, None)
+            except Exception:
+                pass
         if self._closing:
             self._finish_close()
             return
@@ -1476,16 +1519,27 @@ class PiStudioWindow(QMainWindow):
 
     def _force_close(self):
         proc = self._proc
-        if proc is not None and proc.is_alive():
+        out_path = self._active_out_path
+        pids = set()
+        if proc is not None:
+            pid = getattr(proc, "pid", None)
+            if pid:
+                pids.add(pid)
             try:
-                parent = psutil.Process(proc.pid)
-                children = parent.children(recursive=True)
-                for c in children:
+                parent = psutil.Process(pid) if pid else None
+                if parent is not None:
+                    children = parent.children(recursive=True)
+                    for c in children:
+                        if getattr(c, "pid", None):
+                            pids.add(c.pid)
+                        try:
+                            c.kill()
+                        except Exception:
+                            pass
                     try:
-                        c.kill()
-                    except psutil.Error:
+                        parent.kill()
+                    except Exception:
                         pass
-                parent.kill()
             except Exception:
                 try:
                     proc.kill()
@@ -1495,13 +1549,30 @@ class PiStudioWindow(QMainWindow):
                 proc.join(2)
             except Exception:
                 pass
-            self._proc = None
-            self._cmd_q = None
-            self._evt_q = None
+            try:
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(1)
+            except Exception:
+                pass
             if self.controller.backend == "gpu":
                 self._log("مهلت خروج پایان یافت؛ پردازش GPU به اجبار بسته شد (بدون checkpoint).", "warn")
             else:
                 self._log("مهلت خروج پایان یافت؛ پردازش به اجبار بسته شد. آخرین checkpoint معتبر باقی ماند.", "warn")
+        # Remove staging files of this exact output for every known worker/child pid
+        # (and any leftover pid of the same output), never touching other outputs.
+        if out_path:
+            for pid in pids:
+                try:
+                    pi_io.cleanup_temp_files(out_path, pid)
+                except Exception:
+                    pass
+            try:
+                pi_io.cleanup_temp_files(out_path, None)
+            except Exception:
+                pass
+        self._proc = None
+        self._close_queues()
         self._finish_close()
 
     def closeEvent(self, event):
@@ -1524,6 +1595,9 @@ class PiStudioWindow(QMainWindow):
         if self.controller.backend == "gpu":
             question = ("محاسبه‌ی GPU در حال اجراست. با خروج، درخواست توقف پردازش فرستاده "
                         "می‌شود؛ حالت GPU checkpoint ندارد و پیشرفت ذخیره نمی‌شود. خارج می‌شوید؟")
+        elif state == "saving":
+            question = ("ذخیره‌ی خروجی میانی در حال اجراست. با خروج، درخواست توقف فرستاده "
+                        "می‌شود و فایل ناقص ساخته نمی‌شود. خارج می‌شوید؟")
         else:
             question = ("محاسبه در حال اجراست. با خروج، درخواست توقف فرستاده می‌شود، پیشرفت در checkpoint "
                         "ذخیره می‌شود و اجرای بعدی می‌تواند ادامه دهد. خارج می‌شوید؟")
@@ -1538,11 +1612,14 @@ class PiStudioWindow(QMainWindow):
         self._closing_t = time.monotonic()
         event.ignore()
         if self._alive():
-            if state in ("running", "pausing", "paused", "finalizing"):
-                if self._send_cmd(("stop",)):
-                    self.controller.mark_stop_requested()
+            # Send STOP for every active state, including saving; when already
+            # stopping the request is on its way and no duplicate is queued.
+            if state != "stopping" and self._send_cmd(("stop",)):
+                self.controller.mark_stop_requested()
             if self.controller.backend == "gpu":
                 self._log("در حال توقف پردازش GPU و خروج (بدون ذخیره‌ی پیشرفت)…", "warn")
+            elif state == "saving":
+                self._log("در حال توقف ذخیره‌ی خروجی میانی و خروج…", "warn")
             else:
                 self._log("در حال ذخیره‌ی پیشرفت و خروج…", "warn")
             self._refresh_view()

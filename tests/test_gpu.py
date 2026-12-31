@@ -15,6 +15,8 @@ import gmpy2
 import pytest
 
 import pi_gpu as G
+import pi_io
+import pi_math
 
 REF_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "reference", "pi_1000000.txt")
@@ -273,3 +275,179 @@ def test_estimate_box_and_preflight_gpu(monkeypatch):
     issues = ac.preflight_run(10_000_000, backend="gpu", vram_total_gb=est["vram_gb"] * 0.5,
                               total_ram_gb=32.0, available_ram_gb=24.0, free_disk_gb=50.0)
     assert issues and issues[0][0] == "error" and "VRAM" in issues[0][1]
+
+
+def test_gpu_disk_estimate_and_preflight_count_existing_destination():
+    import app_controller as ac
+    t = 100_000_000
+    base = G.estimate_resources(t)["disk_gb"]
+    old_bytes = 120_000_000                       # an existing 100M-digit output
+    est = G.estimate_resources(t, existing_bytes=old_bytes)
+    assert est["disk_gb"] == pytest.approx(base + old_bytes / 2**30)
+    assert G.estimate_resources(t, existing_bytes=-1)["disk_gb"] == pytest.approx(base)
+    free_gb = base * 1.05                         # enough for new output only, not old+new
+    common = dict(available_ram_gb=1e6, total_ram_gb=1e6, free_disk_gb=free_gb,
+                  backend="gpu", vram_total_gb=8.0)
+    assert ac.preflight_run(t, **common) == []
+    issues = ac.preflight_run(t, existing_output_bytes=old_bytes, **common)
+    assert issues and issues[0][0] == "error" and "دیسک" in issues[0][1]
+
+
+# ------------------------------------------------------------------ regressions
+@pytest.mark.parametrize("terms", [6, 7, 12, 30, 75])
+@pytest.mark.parametrize("leaf_terms", [1, 3, 5])
+def test_binary_split_with_odd_leaf_terms_matches_cpu(terms, leaf_terms):
+    """Splitting is purely additive: odd leaf sizes must give exactly the same Q, T."""
+    _P, Q, T = pi_math.bs(0, terms, need_p=False)
+    Qg, Tg = G._binary_split(terms, leaf_terms=leaf_terms)
+    assert G._toint(Qg) == int(Q)
+    assert G._toint(Tg) == int(T)
+
+
+def test_binary_split_odd_leaves_produce_correct_pi_digits(ref):
+    n = 100
+    k = pi_math.terms_needed(n)
+    Q, T = G._binary_split(k, leaf_terms=3)
+    assert pi_math.pi_digits(Q, T, n, k) == "3" + ref[2:2 + n]
+
+
+def test_bmul_rejects_negative_operands():
+    with pytest.raises(ValueError):
+        G.bmul(10, -3)
+    with pytest.raises(ValueError):
+        G.bmul(-10, 3)
+
+
+def test_compute_odd_leaf_terms_matches_reference(cuda, ref):
+    got = G.compute_pi_digits(200, leaf_terms=3)
+    assert got == "3" + ref[2:202]
+
+
+@pytest.mark.parametrize("args,kwargs", [
+    ((0,), {}),
+    ((-5,), {}),
+    ((100,), {"leaf_terms": 0}),
+    ((100,), {"leaf_terms": -1}),
+    ((G.MAX_TARGET + 1,), {}),
+])
+def test_compute_validates_inputs_before_touching_cuda(monkeypatch, args, kwargs):
+    def forbidden():
+        raise AssertionError("CUDA must not be loaded for invalid input")
+    monkeypatch.setattr(G, "_load_cupy", forbidden)
+    with pytest.raises(ValueError):
+        G.compute_pi_digits(*args, **kwargs)
+
+
+def test_binary_split_rejects_nonpositive_arguments():
+    for bad in (0, -1, -99):
+        with pytest.raises(ValueError):
+            G._binary_split(6, leaf_terms=bad)
+        with pytest.raises(ValueError):
+            G._binary_split(bad, leaf_terms=2)
+
+
+@pytest.mark.parametrize("argv", [
+    ["0"],
+    ["-5"],
+    [str(G.MAX_TARGET + 1)],
+    ["100", "--leaf-terms", "0"],
+    ["100", "--leaf-terms", "-2"],
+])
+def test_cli_rejects_invalid_arguments_without_computing(monkeypatch, argv):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("compute_pi_digits must not run for invalid CLI input")
+    monkeypatch.setattr(G, "compute_pi_digits", forbidden)
+    with pytest.raises(SystemExit) as ei:
+        G._cli(argv)
+    assert ei.value.code != 0
+
+
+def test_cli_preview_places_decimal_after_first_digit(monkeypatch, capsys):
+    digits = "314159265358979323846" + "0" * 80
+    monkeypatch.setattr(G, "compute_pi_digits", lambda *a, **k: digits)
+    assert G._cli(["100", "--quiet"]) == 0
+    out = capsys.readouterr().out
+    assert "3.1415926535..." in out
+    assert "31.415" not in out
+
+
+@pytest.mark.parametrize("target", [0, -1, G.MAX_TARGET + 1])
+def test_worker_rejects_invalid_targets_before_cuda(monkeypatch, tmp_path, target):
+    calls = []
+    def availability():
+        calls.append(1)
+        return False, {"error": "should not be reached"}
+    monkeypatch.setattr(G, "availability", availability)
+    cmd_q, evt_q = queue.Queue(), queue.Queue()
+    G.worker(target, None, str(tmp_path / "bad.txt"), cmd_q, evt_q, 1, False, {})
+    assert not calls
+    evt = evt_q.get_nowait()
+    assert evt[0] == "error" and "ارقام" in evt[1]
+    assert not (tmp_path / "bad.txt").exists()
+
+
+def test_worker_stop_during_output_write_cleans_up(monkeypatch, tmp_path):
+    """STOP arriving while the GPU result is being written must abort and leave no files."""
+    monkeypatch.setattr(G, "availability", lambda: (True, {"name": "fake-gpu"}))
+    monkeypatch.setattr(G, "_max_fft", lambda: 18)
+    digits = "3" + "1" * (pi_io.OUTPUT_CHUNK_CHARS + 100)
+    monkeypatch.setattr(G, "compute_pi_digits", lambda *a, **k: digits)
+
+    cmd_q, evt_q = queue.Queue(), queue.Queue()
+    real_chunks = pi_io._digit_chunks
+
+    def chunks_with_stop(text, *a, **kw):
+        cmd_q.put(("stop",))
+        yield from real_chunks(text, *a, **kw)
+
+    monkeypatch.setattr(pi_io, "_digit_chunks", chunks_with_stop)
+    out = tmp_path / "stopped_write.txt"
+    G.worker(1000, None, str(out), cmd_q, evt_q, 1, False, {})
+    events = []
+    while True:
+        try:
+            events.append(evt_q.get_nowait())
+        except queue.Empty:
+            break
+    assert events[-1][0] == "stopped", events[-3:]
+    assert not out.exists() and not os.path.exists(str(out) + ".meta.json")
+    assert not [f for f in os.listdir(tmp_path) if ".tmp-" in f]
+
+
+def test_load_cupy_retries_after_transient_failure(monkeypatch):
+    class FakeRuntime:
+        def __init__(self):
+            self.ready = False
+        def getDeviceCount(self):
+            if not self.ready:
+                raise RuntimeError("driver still starting")
+            return 1
+
+    class FakeCuda:
+        def __init__(self):
+            self.runtime = FakeRuntime()
+
+    class FakeCupy:
+        __version__ = "0.0-test"
+        def __init__(self):
+            self.cuda = FakeCuda()
+        def zeros(self, n):
+            return [0] * n
+
+    fake = FakeCupy()
+    monkeypatch.setattr(G, "_cp", None)
+    monkeypatch.setattr(G, "_import_error", None)
+    monkeypatch.setitem(sys.modules, "cupy", fake)
+    assert G._load_cupy() is None
+    assert G._import_error is not None
+    fake.cuda.runtime.ready = True
+    assert G._load_cupy() is fake
+    assert G._import_error is None
+
+
+def test_max_fft_env_override_is_not_cached_stale(monkeypatch):
+    monkeypatch.setattr(G, "_max_fft_log2", None)
+    monkeypatch.setenv("PI_GPU_MAX_FFT_LOG2", "20")
+    assert G._max_fft() == 20
+    monkeypatch.setenv("PI_GPU_MAX_FFT_LOG2", "22")
+    assert G._max_fft() == 22

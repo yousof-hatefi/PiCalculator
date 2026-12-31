@@ -119,47 +119,74 @@ def _probe_gpu_child(conn):
             pass
 
 
-def probe_gpu_backend(timeout=30.0):
+def probe_gpu_backend(timeout=30.0, stop_event=None):
     """Probe CUDA/CuPy availability without loading CUDA into the GUI process.
 
     The probe runs in a short-lived spawned child (CuPy, cuFFT and the CUDA
     context would otherwise stay resident in the window process).  Returns
     {"ok": bool, "frozen": bool, "info": dict|None, "error": str}.
+
+    The child is always reaped and both pipe ends are closed on every path
+    (valid result, timeout, cancellation, spawn error, exception).  The wait is
+    sliced so a caller-supplied ``stop_event`` can cancel promptly.
     """
     if getattr(sys, "frozen", False):
         return frozen_gpu_error()
-    proc = None
+    recv = send = proc = None
+    started = False
     try:
         ctx = mp.get_context("spawn")
         recv, send = ctx.Pipe(duplex=False)
         proc = ctx.Process(target=_probe_gpu_child, args=(send,), name="pi-gpu-probe",
                            daemon=True)
         proc.start()
+        started = True
         send.close()
+        send = None
         res = None
-        if recv.poll(float(timeout)):
-            try:
-                res = recv.recv()
-            except EOFError:
-                res = None
-        recv.close()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if recv.poll(min(0.1, remaining)):
+                try:
+                    res = recv.recv()
+                except EOFError:
+                    res = None
+                break
         if not isinstance(res, dict):
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(2)
+            cancelled = stop_event is not None and stop_event.is_set()
             return {"ok": False, "frozen": False, "info": None,
-                    "error": "بررسی موتور GPU ناموفق بود یا زمان آن تمام شد."}
-        proc.join(3)
-        if proc.is_alive():
-            proc.terminate()
+                    "error": ("بررسی موتور GPU لغو شد." if cancelled else
+                              "بررسی موتور GPU ناموفق بود یا زمان آن تمام شد.")}
         return res
     except Exception as exc:                    # noqa: BLE001
-        if proc is not None and proc.is_alive():
+        return {"ok": False, "frozen": False, "info": None, "error": str(exc)}
+    finally:
+        for conn in (recv, send):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:               # noqa: BLE001
+                    pass
+        if started and proc is not None:
             try:
                 proc.terminate()
             except Exception:                   # noqa: BLE001
                 pass
-        return {"ok": False, "frozen": False, "info": None, "error": str(exc)}
+            try:
+                proc.join(2)
+            except Exception:                   # noqa: BLE001
+                pass
+            try:
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(2)
+            except Exception:                   # noqa: BLE001
+                pass
 
 
 class GpuProbeService(QObject):
@@ -171,25 +198,34 @@ class GpuProbeService(QObject):
         super().__init__(parent)
         self._thread = None
         self._started = False
+        self._stop_event = None
 
     def start(self):
         if self._started:
             return
         self._started = True
+        self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, name="pi-gpu-probe", daemon=True)
         self._thread.start()
 
     def stop(self):
-        pass                                        # probe child is short-lived; daemon thread
+        ev = self._stop_event
+        if ev is not None:
+            ev.set()
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=5.0)
 
     def _run(self):
         try:
-            res = probe_gpu_backend()
+            res = probe_gpu_backend(stop_event=self._stop_event)
         except Exception as exc:                    # noqa: BLE001
             res = {"ok": False, "frozen": False, "info": None, "error": str(exc)}
         if not isinstance(res, dict):
             res = {"ok": False, "frozen": False, "info": None,
                    "error": "پاسخ نامعتبر از بررسی GPU"}
+        if self._stop_event is not None and self._stop_event.is_set():
+            return                                  # shutting down: do not emit
         try:
             self.probed.emit(res)
         except RuntimeError:

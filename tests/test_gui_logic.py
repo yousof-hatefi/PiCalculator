@@ -45,6 +45,8 @@ def test_normalize_digits(text, expected):
     ("1", 1),
     ("00000000000005", 5),
     ("۰۰۰۰۱۲۳", 123),
+    ("\uff15", 5),                    # fullwidth digits stay accepted
+    ("\u096b", 5),                    # Devanagari decimal digit (int() accepts it)
     (str(ac.MAX_TARGET), ac.MAX_TARGET),
 ])
 def test_parse_digits_accepts_persian_arabic_and_separators(text, expected):
@@ -53,12 +55,30 @@ def test_parse_digits_accepts_persian_arabic_and_separators(text, expected):
 
 @pytest.mark.parametrize("text", [
     "", "   ", "abc", "12.5", "0", "0000", "-5", "۱۲۳abc", "1e6", str(ac.MAX_TARGET + 1),
-    "9" * 20,
+    "9" * 20, "\u00b2", "\u2460",          # superscript 2 / circled 1: isdigit() but not int()-able
 ])
 def test_parse_digits_rejects_invalid(text):
     with pytest.raises(ValueError) as ei:
         ac.parse_digits(text)
-    assert str(ei.value)                         # user-presentable Persian message
+    assert "تعداد ارقام" in str(ei.value), str(ei.value)
+
+
+def test_parse_digits_nondecimal_unicode_gets_persian_message():
+    for text in ("\u00b2", "\u2460"):
+        with pytest.raises(ValueError, match="تعداد ارقام"):
+            ac.parse_digits(text)
+
+
+def test_preflight_counts_existing_destination_when_overwriting():
+    t = 100_000_000
+    est = pi_engine.estimate_resources(t)
+    old_gb = 2.0
+    free_gb = est["disk_gb"] + 0.5                  # fits the new file, not old + new
+    assert ac.preflight_run(t, available_ram_gb=1e6, total_ram_gb=1e6,
+                            free_disk_gb=free_gb) == []
+    issues = ac.preflight_run(t, available_ram_gb=1e6, total_ram_gb=1e6,
+                              free_disk_gb=free_gb, existing_output_bytes=int(old_gb * 2**30))
+    assert issues and issues[0][0] == "error" and "دیسک" in issues[0][1]
 
 
 def test_parse_digits_messages_are_persian():
@@ -393,7 +413,8 @@ def test_gpu_backend_work_fraction_progress_and_snapshot():
 def test_preflight_gpu_uses_gpu_estimates_and_vram_check(monkeypatch):
     import pi_gpu
     est = {"ram_gb": 1.5, "vram_gb": 3.0, "disk_gb": 0.1}
-    monkeypatch.setattr(pi_gpu, "estimate_resources", lambda t: dict(est))
+    monkeypatch.setattr(pi_gpu, "estimate_resources",
+                        lambda t, existing_bytes=0: dict(est))
     # comfortable GPU run; mem_gb is ignored in GPU mode (no checkpoint/memory cap)
     issues = ac.preflight_run(10_000_000, mem_gb=0.05, available_ram_gb=24.0,
                               total_ram_gb=32.0, free_disk_gb=10.0,
@@ -431,3 +452,130 @@ def test_probe_gpu_backend_short_circuits_when_frozen(monkeypatch):
     monkeypatch.setattr(ui_services.sys, "frozen", True, raising=False)
     res = ui_services.probe_gpu_backend(timeout=0.1)
     assert res == ui_services.frozen_gpu_error()        # no child process is spawned
+
+
+def _fake_probe_context(events, *, timeout_child=True, start_error=None, recv_payload=None):
+    """Build a fake multiprocessing context for probe_gpu_backend termination tests."""
+    class FakeRecv:
+        def __init__(self):
+            self.closed = False
+            self.reads = 0
+        def poll(self, timeout):
+            events.append("poll")
+            if recv_payload is not None:
+                self.reads += 1
+                return self.reads >= 2
+            return False
+        def recv(self):
+            events.append("recv")
+            return recv_payload
+        def close(self):
+            self.closed = True
+            events.append("recv.close")
+
+    class FakeSend:
+        def __init__(self):
+            self.closed = False
+        def close(self):
+            self.closed = True
+            events.append("send.close")
+
+    class FakeProc:
+        def __init__(self, target=None, args=(), name=None, daemon=None):
+            self.pid = 424242
+            self.terminated = 0
+            self.killed = 0
+            self.joins = []
+            self.alive = True
+        def start(self):
+            events.append("start")
+            if start_error:
+                raise RuntimeError(start_error)
+        def is_alive(self):
+            return self.alive
+        def terminate(self):
+            self.terminated += 1
+            events.append("terminate")
+            if not timeout_child:
+                self.alive = False
+        def kill(self):
+            self.killed += 1
+            events.append("kill")
+            self.alive = False
+        def join(self, timeout=None):
+            self.joins.append(timeout)
+            events.append(("join", timeout))
+
+    recv, send = FakeRecv(), FakeSend()
+    proc = FakeProc()
+
+    class FakeCtx:
+        def Pipe(self, duplex=False):
+            return recv, send
+        def Process(self, **kw):
+            return proc
+
+    class FakeMP:
+        @staticmethod
+        def get_context(name):
+            return FakeCtx()
+
+    return FakeMP, proc, recv, send
+
+
+def test_probe_gpu_backend_kills_stubborn_child_and_closes_pipes(monkeypatch):
+    import ui_services
+    events = []
+    FakeMP, proc, recv, send = _fake_probe_context(events)
+    monkeypatch.setattr(ui_services, "mp", FakeMP)
+    res = ui_services.probe_gpu_backend(timeout=0.01)
+    assert res["ok"] is False and res["frozen"] is False
+    assert "زمان" in res["error"] or "ناموفق" in res["error"]
+    assert proc.terminated == 1 and proc.killed == 1 and not proc.alive
+    assert len(proc.joins) >= 2
+    assert recv.closed and send.closed
+    assert events.count("kill") == 1
+
+
+def test_probe_gpu_backend_closes_pipes_when_spawn_fails(monkeypatch):
+    import ui_services
+    events = []
+    FakeMP, proc, recv, send = _fake_probe_context(events, start_error="cannot spawn")
+    monkeypatch.setattr(ui_services, "mp", FakeMP)
+    res = ui_services.probe_gpu_backend(timeout=0.01)
+    assert res["ok"] is False and "cannot spawn" in res["error"]
+    assert recv.closed and send.closed and proc.killed == 0
+
+
+def test_probe_gpu_backend_reaps_child_even_after_valid_result(monkeypatch):
+    import ui_services
+    events = []
+    payload = {"ok": True, "frozen": False, "info": {"name": "fake"}, "error": ""}
+    FakeMP, proc, recv, send = _fake_probe_context(events, recv_payload=payload)
+    monkeypatch.setattr(ui_services, "mp", FakeMP)
+    res = ui_services.probe_gpu_backend(timeout=0.5)
+    assert res == payload
+    assert proc.terminated == 1 and proc.killed == 1 and not proc.alive
+    assert recv.closed and send.closed
+
+
+def test_gpu_probe_service_stop_signals_and_joins_worker(monkeypatch):
+    import threading
+    import ui_services
+    started = threading.Event()
+    seen = {}
+
+    def fake_probe(timeout=30.0, stop_event=None):
+        seen["stop_event"] = stop_event
+        started.set()
+        stopped = bool(stop_event and stop_event.wait(2.0))
+        seen["stopped"] = stopped
+        return {"ok": False, "frozen": False, "info": None, "error": "cancelled"}
+
+    monkeypatch.setattr(ui_services, "probe_gpu_backend", fake_probe)
+    svc = ui_services.GpuProbeService()
+    svc.start()
+    assert started.wait(2.0)
+    svc.stop()
+    assert seen.get("stopped") is True
+    assert svc._thread is not None and not svc._thread.is_alive()
